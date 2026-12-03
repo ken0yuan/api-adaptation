@@ -10,6 +10,7 @@ import sqlite3
 import sys
 
 from adaptation_target import run_target, strategy_table
+from api_documentation import documentation_for
 CATEGORIES = {'算子类API': '计算类', '框架类API': '框架类',
               '分布式类API': '分布式类', '图模式类API': '图模式类'}
 ADAPTATION_TYPES = {category: db_type for db_type, category in CATEGORIES.items()}
@@ -56,7 +57,7 @@ def representative(conn, api, table):
 
 
 def prepare(database, api, task=None, *, category=None, generation_only=True, table=None, strategy_only=False,
-            repair_entry=None):
+            repair_entry=None, run_dir=None):
     table = strategy_table(table)
     if category is not None and category not in GENERATOR_CATEGORIES:
         raise ValueError('生成器类别须为计算类、框架类、分布式类或图模式类')
@@ -80,7 +81,7 @@ def prepare(database, api, task=None, *, category=None, generation_only=True, ta
         generator_category = category if category is not None else CATEGORIES.get(adaptation_type)
         if generator_category is None:
             raise ValueError(f'{api}: {adaptation_type}尚无对应的生成器初分类别')
-        return {
+        result = {
             'task': task if task is not None else api,
             'api': api,
             'database_api': row['API名称'],
@@ -93,6 +94,11 @@ def prepare(database, api, task=None, *, category=None, generation_only=True, ta
             'generation_only': generation_only,
             'classification_source': origin,
         }
+        if run_dir is not None:
+            document = documentation_for(run_dir, api, database_api=row['API名称'], task=task)
+            if document is not None:
+                result['api_doc'] = document
+        return result
 
 
 def main():
@@ -118,7 +124,7 @@ def main():
             repair_entry = entry_for(load(args.repair_results), args.api)
         result = prepare(args.database, args.api, args.task, category=args.category,
                          generation_only=not args.execute_npu, table=table, strategy_only=args.strategy_only,
-                         repair_entry=repair_entry)
+                         repair_entry=repair_entry, run_dir=args.run_dir)
     except (ValueError, sqlite3.Error, KeyError, OSError) as error:
         print('GENERATION_INPUT_FAILED: ' + str(error), file=sys.stderr)
         return 1

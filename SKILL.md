@@ -16,6 +16,7 @@ description: 处理 PyTorch API 的 NPU 适配与测试用例补充。当用户�
 | 任务范围 | 本次要覆盖的场景、要运行的设备和交付终点 |
 | 测试环境 | 已准备好的 Python 解释器路径，以及需要加载的环境脚本 |
 | PyTorch 源码 | 与测试环境对应的 PyTorch 源码目录 |
+| API文档 | 本次 `adapt-information.json.api-docs` 提供的逐API本地HTML，路径相对本次run目录；供生成、审核和适配参考 |
 | torch_npu 源码 | 本次写入测试文件的 torch_npu 源码目录 |
 | API 策略表 | SQLite 数据库路径和调用方选定的表名。AI_LOOP 交接的 nightly 表为 `API支持数据`，固定发行版为 `API支持数据_<主版本>.<次版本>`。独立调用可指定表，省略时沿用主表 |
 | 开发分支 | 写入测试用例的 torch_npu 分支，默认沿用当前分支 |

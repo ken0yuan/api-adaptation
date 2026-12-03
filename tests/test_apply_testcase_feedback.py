@@ -22,7 +22,7 @@ class FeedbackTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.database = self.root/'api.sqlite3'
         self.source = self.root/'torch_npu'
-        test = self.source/'test/api_supplement/torch/det/test_torch_det.py'
+        test = self.source/'test/api_supplement/torch/long_alias/test_torch_long_alias.py'
         test.parent.mkdir(parents=True)
         test.write_text('import unittest\n')
         with closing(sqlite3.connect(self.database)) as c, c:
@@ -35,7 +35,7 @@ class FeedbackTests(unittest.TestCase):
                       ('torch.long_alias','是','支持','torch.det',None,None,'否',None,None,'2.14'))
         self.feedback = prepare(self.database, 'torch.long_alias')
         self.feedback.update({'generator_category':'计算类','generation':'generated',
-                              'test_files':['test/api_supplement/torch/det/test_torch_det.py'],
+                              'test_files':['test/api_supplement/torch/long_alias/test_torch_long_alias.py'],
                               'category_reason':'行列式是矩阵数值计算，应使用计算类规范。'})
 
     def rows(self):
@@ -116,7 +116,8 @@ class FeedbackTests(unittest.TestCase):
 
     def test_wrong_api_or_filename_cannot_update_database(self):
         for name in ['test/api_supplement/torch/abs/test_torch_abs.py',
-                     'test/api_supplement/torch/det/test_wrong_name.py']:
+                     'test/api_supplement/torch/det/test_torch_det.py',
+                     'test/api_supplement/torch/long_alias/test_wrong_name.py']:
             with self.subTest(name=name):
                 path = self.source/name
                 path.parent.mkdir(parents=True, exist_ok=True)

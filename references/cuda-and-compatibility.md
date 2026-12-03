@@ -9,7 +9,7 @@
 | `torch.cuda.execute_on_streams` | `torch/cuda/streams.py` 的 `execute_on_streams` | 回调如何切换到指定流、子流和调用流怎样相互等待、异常后如何恢复调用流。可直接从 Python 函数读出这些行为。 |
 | `torch.Event.ipc_handle` | `torch/csrc/Event.cpp` 的 Python 绑定 → `c10/core/Event.h` → `c10/core/impl/InlineEvent.h` → `c10/cuda/impl/CUDAGuardImpl.h` 的 `getEventIPCHandle` | 公共层何时确定设备、何时调用后端，CUDA 如何导出设备事件。对照 NPU 仓库已有的事件实现，再决定怎样满足相同的可观察行为。 |
 | `ShardedGradScaler.scale` | `torch/distributed/fsdp/sharded_grad_scaler.py` 的 `ShardedGradScaler.scale` | CUDA 和其他设备共用的 Python 路径如何选择复制目标、何时使用缩放因子，以及副本是否跨调用复用。 |
-| 有 ATen schema 的算子 | 在 `aten/src/ATen/native/native_functions.yaml` 查准确重载及 dispatch 符号，再查符号定义。设备实现常在 `aten/src/ATen/native/cuda/`；也可能落到库后端或共享组合实现。 | 识别该重载真正执行的路径。分派表查法见[算子适配案例](../examples/operator-adaptations.md)。 |
+| 有 ATen schema 的算子 | 在 `aten/src/ATen/native/native_functions.yaml` 查准确重载及 dispatch 符号，再查符号定义。设备实现常在 `aten/src/ATen/native/cuda/`；也可能落到库后端或共享组合实现。 | 识别该重载真正执行的路径。分派表查法见[如何定位 NPU 修改点](operator-adaptations.md)。 |
 
 例如，在 PyTorch 源码仓中这样找流 API 和通用 Event 的后端实现：
 

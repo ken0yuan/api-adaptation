@@ -45,4 +45,4 @@ PR 修改了 `torch_npu/csrc/aten/ops/op_api/CloneKernelOpApi.cpp` 中的 `NPUNa
 2. 在 NPU 上准备两份权重，一份普通连续，另一份使用已验证的「按目标 stride 分配再复制」构造，以便绕过正在调查的 `clone`。先确认两者 shape、dtype、逻辑数值一致，stride 确实不同。
 3. 固定设备、输入和参数，分别将两份权重直接交给同一消费者。按算子的精度约定将两次输出与可信参考比较。消费者承诺返回特定布局时才额外断言输出 stride。
 
-若只有 channels-last 输入产生错误数值，就已有独立于 `clone` 的复现，可将该消费者纳入适配并在其测试中保留该样例。若两种布局结果均正确，本次调查记录已验证的输入范围即可。若显式报错，则核对公开 API 是否允许该布局，再判断是支持缺口还是约定内的限制。[算子适配案例](../../examples/operator-adaptations.md)
+若只有 channels-last 输入产生错误数值，就已有独立于 `clone` 的复现，可将该消费者纳入适配并在其测试中保留该样例。若两种布局结果均正确，本次调查记录已验证的输入范围即可。若显式报错，则核对公开 API 是否允许该布局，再判断是支持缺口还是约定内的限制。[如何定位 NPU 修改点](../../references/operator-adaptations.md)

@@ -31,6 +31,10 @@ class WithdrawTests(unittest.TestCase):
               '-c', 'commit.gpgsign=false', 'commit', '-qm', msg)
 
     def setUp(self):
+        # The fixture APIs have no entries in the public PyTorch docs inventory.
+        docs = patch('prepare_adapt_information.download_api_docs', return_value={}, create=True)
+        docs.start()
+        self.addCleanup(docs.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -96,6 +100,7 @@ class WithdrawTests(unittest.TestCase):
         self.put(self.report,dict(device='cuda',results=gpu_items,manifest_sha256=w.file_hash(self.manifest)))
         self.put(self.result,{'results':self.rows})
         a=w.read_object(self.adapt);a['api-status']=dict.fromkeys(['torch.a','torch.b'],'支持');self.put(self.adapt,a)
+        self.record_failed_retest(self.rows[0])
         self.commit('batch tests')
         self.db_hash=w.file_hash(self.db)
         self.class_hash=w.file_hash(self.classification)
@@ -110,32 +115,62 @@ class WithdrawTests(unittest.TestCase):
         self.assertEqual(w.file_hash(self.db),self.db_hash)
         self.assertEqual(w.file_hash(self.classification),self.class_hash)
 
-    def test_active_design_cannot_be_withdrawn_with_only_a_baseline_failure(self):
-        row = self.rows[0]
-        row.update(next_step='step2', execution='fail', status='待适配')
+    def record_failed_retest(self, row):
+        npu = row['device_validation']['npu']
+        snapshot = self.run / npu['snapshot']
+        design = self.loop / (row['api'] + '-design.md')
+        design.write_text('Adapt the fixture implementation')
+        row['adaptation'] = dict(attempt='retry', design=design.relative_to(self.run).as_posix(),
+                                 sha256=w.file_hash(design))
+        self.put(snapshot, dict(w.read_object(snapshot), adaptation_attempt='retry'))
+        self.put(snapshot.with_suffix('.coverage.json'), dict(api=row['api'], snapshot_sha256=w.file_hash(snapshot)))
+        npu['artifacts'][npu['snapshot']] = w.file_hash(snapshot)
+        npu['execution'] = 'fail'
+        row.update(next_step='step3', execution='fail', status='待适配')
         self.put(self.result, {'results': self.rows})
-        with self.assertRaisesRegex(ValueError, '仍待 Step 2'):
+        adapt = w.read_object(self.adapt)
+        adapt['api-status'][row['api']] = '待适配'
+        self.put(self.adapt, adapt)
+
+    def withdraw(self, api, **kwargs):
+        row = self.rows[1] if api == 'torch.b' else self.rows[0]
+        return w.withdraw(self.run, api, final_report=row['report'], **kwargs)
+
+    def test_requires_current_step3_failed_retest(self):
+        row = self.rows[0]
+        for step, execution in [('step1', 'partial'), ('step2', 'fail')]:
+            with self.subTest(step=step):
+                row.update(next_step=step, execution=execution)
+                self.put(self.result, {'results': self.rows})
+                with self.assertRaisesRegex(ValueError, 'Step 3'):
+                    self.withdraw(row['api'])
+        self.record_failed_retest(row)
+        report = self.run / 'final-assessment.md'
+        report.write_text(row['api'])
+        with self.assertRaisesRegex(ValueError, '当前适配轮次'):
+            w.withdraw(self.run, row['api'], final_report=report.name)
+        with self.assertRaisesRegex(ValueError, 'final-report'):
             w.withdraw(self.run, row['api'])
         self.assertTrue((self.repo / row['test_files'][0]).is_file())
-        report = self.run / 'final-assessment.md'
-        report.write_text(row['api'] + '：本轮最终验证及依赖依据', encoding='utf8')
-        preview = w.withdraw(self.run, row['api'], dry=True, final_report=report.name)
-        self.assertEqual(preview['status'], 'WITHDRAWAL_PREVIEW')
+        row['adaptation']['attempt'] = 'other-attempt'
+        self.put(self.result, {'results': self.rows})
+        with self.assertRaisesRegex(ValueError, '其他适配轮次'):
+            self.withdraw(row['api'])
 
     def test_mixed_batch_and_real_resumption(self):
         old_report=self.report.read_bytes()
         ticket=self.manifest.with_name('step1-request.json')
         self.put(ticket,dict(status='needs_workstation',apis=['torch.a','torch.b']))
-        preview=w.withdraw(self.run,'torch.alias',dry=True)
+        preview=self.withdraw('torch.alias',dry=True)
         self.assertEqual(preview['remove_tests'],self.rows[0]['test_files'])
         self.assertEqual(len(w.read_object(self.result)['results']),2)
-        outcome=w.withdraw(self.run,'torch.alias')
+        outcome=self.withdraw('torch.alias')
         self.assertEqual(outcome['reexport_apis'],['torch.b'])
         self.assertFalse(ticket.exists())
         self.assertFalse((self.loop/'handoffs/a.json').exists())
         self.assertTrue((self.loop/'handoffs/b.json').is_file())
         self.assertFalse((self.repo/self.rows[0]['test_files'][0]).exists())
-        self.assertFalse((self.run/self.rows[0]['report']).exists())
+        self.assertTrue((self.run/self.rows[0]['report']).is_file())
         self.assertFalse((self.run/self.rows[0]['report']).with_name('snapshot.coverage.json').exists())
         self.assertTrue((self.run/self.rows[1]['report']).with_name('snapshot.coverage.json').exists())
         self.assertTrue((self.repo/self.helper).is_file())
@@ -152,14 +187,15 @@ class WithdrawTests(unittest.TestCase):
         self.assertEqual(w.read_object(self.mapping),{'nightly':{'adapt-torch.b':self.branch},'2.15':{'adapt-torch.a':'another-branch'}})
         check_gpu_evidence(self.run,self.repo,w.git(self.repo,'rev-parse','HEAD'),self.result,
                            [r['test_files'][0] for r in self.rows],'')
-        self.assertEqual(w.withdraw(self.run,'torch.a')['status'],'ALREADY_WITHDRAWN')
+        self.assertEqual(self.withdraw('torch.a')['status'],'ALREADY_WITHDRAWN')
         self.checked()
 
     def test_nightly_input_and_empty_batch(self):
         basic=w.read_object(self.basic);basic['problem-description']='New API needs adaptation';self.put(self.basic,basic)
+        self.record_failed_retest(self.rows[1])
         added=self.run/'api-refresh/added-apis.json'
         self.put(added,['torch.alias','torch.b'])
-        w.withdraw(self.run,'torch.a');w.withdraw(self.run,'torch.b')
+        self.withdraw('torch.a');self.withdraw('torch.b')
         self.assertEqual(self.prepare_all(),('NO_ADAPTATION_REQUIRED','NO_ADAPTATION_REQUIRED','NO_TASKS_TO_DISPATCH'))
         self.assertEqual(json.loads(added.read_bytes()),['torch.alias','torch.b'])
         self.checked()
@@ -172,10 +208,10 @@ class WithdrawTests(unittest.TestCase):
         ticket=self.manifest.with_name('step1-request.json')
         self.put(ticket,dict(status='running',apis=['torch.a']))
         with self.assertRaisesRegex(ValueError,'active test'):
-            w.withdraw(self.run,'torch.a')
+            self.withdraw('torch.a')
         self.assertNotIn('withdrawing-api',w.read_object(self.adapt))
         ticket.unlink()
-        w.withdraw(self.run,'torch.a')
+        self.withdraw('torch.a')
         self.assertTrue((self.repo/a).exists())
         self.assertEqual(w.read_object(self.mapping)['nightly']['adapt-torch.a'],'another')
         self.checked()
@@ -189,10 +225,10 @@ class WithdrawTests(unittest.TestCase):
             if p==self.result:raise OSError('fixture interruption')
             writer(p,value)
         with patch.object(w,'write_json',side_effect=interrupt),self.assertRaisesRegex(OSError,'interruption'):
-            w.withdraw(self.run,'torch.a')
+            self.withdraw('torch.a')
         with self.assertRaisesRegex(ValueError,'incomplete'):
             prepare(self.basic,root=self.root)
-        w.withdraw(self.run,'torch.a')
+        self.withdraw('torch.a')
         self.assertEqual(w.read_object(pr),old)
         # Invoke only the local receipt consumer, with a fixture remote response.
         remote={'head':{'ref':self.branch,'sha':old['commit'],'repo':{'full_name':old['fork']}},
@@ -203,10 +239,14 @@ class WithdrawTests(unittest.TestCase):
 
     def test_path_escape_rejected_before_any_edit(self):
         self.rows[0]['test_files']=['../outside.py']
+        npu = self.rows[0]['device_validation']['npu']
+        snapshot = self.run / npu['snapshot']
+        self.put(snapshot, dict(w.read_object(snapshot), test_files=['../outside.py']))
+        npu['artifacts'][npu['snapshot']] = w.file_hash(snapshot)
         self.put(self.result,{'results':self.rows})
         before=self.adapt.read_bytes()
         with self.assertRaisesRegex(ValueError,'Invalid relative path'):
-            w.withdraw(self.run,'torch.a')
+            self.withdraw('torch.a')
         self.assertEqual(before,self.adapt.read_bytes())
         self.checked()
 
@@ -215,7 +255,8 @@ class WithdrawTests(unittest.TestCase):
         changed.write_text('locally edited after the recorded run')
         draft = self.run / 'pr-body.md'
         draft.write_text('torch.a and torch.b')
-        argv = [sys.executable, '-B', w.__file__, '--run-dir', str(self.run), '--api', 'torch.a']
+        argv = [sys.executable, '-B', w.__file__, '--run-dir', str(self.run), '--api', 'torch.a',
+                '--final-report', self.rows[0]['report']]
         plan = json.loads(subprocess.check_output(argv + ['--dry-run']))
         self.assertIn(self.rows[0]['test_files'][0], plan['review_source'])
         self.assertEqual(plan['drafts_naming_api'], ['pr-body.md'])
@@ -245,7 +286,7 @@ class WithdrawTests(unittest.TestCase):
         maps = w.read_object(self.mapping)
         maps['2.15'] = dict(maps['nightly'])
         self.put(self.mapping, maps)
-        w.withdraw(self.run, 'torch.alias')
+        self.withdraw('torch.alias')
         self.assertIn('adapt-torch.a', w.read_object(self.mapping)['nightly'])
         self.assertNotIn('adapt-torch.a', w.read_object(self.mapping)['2.15'])
         prepare(self.basic, root=self.root)
@@ -269,7 +310,7 @@ class WithdrawTests(unittest.TestCase):
         old_mixed = self.report.parent/'artifacts-1/junit.xml'
         old_mixed.parent.mkdir()
         old_mixed.write_text('<shared/>')
-        w.withdraw(self.run,'torch.a')
+        self.withdraw('torch.a')
         self.assertFalse((old/'test.log').exists())
         self.assertFalse((private/'evidence/report.json').exists())
         self.assertFalse(junit.exists())

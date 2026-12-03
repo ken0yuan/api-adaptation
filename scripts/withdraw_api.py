@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import sys
 
-from npu_handoff import file_hash, record_lock
+from npu_handoff import file_hash, record_lock, verify_evidence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'AI_LOOP/scripts'))
 from branch_mapping import branch_group, grouped_mapping
@@ -327,12 +327,18 @@ def withdraw(run, api, source=None, dry=False, final_report=None):
                 rows.append(row)
             else:
                 kept.append(row)
-        if not pending and any(row.get('next_step') == 'step2' for row in rows):
-            if not final_report:
-                raise ValueError('该 API 仍待 Step 2 设计。已有最终撤回结论时，用 --final-report 指明本批依据。')
-            evidence = contained(run, final_report)
-            if not evidence.is_file() or not any(name in evidence.read_text(encoding='utf8') for name in names):
-                raise ValueError('最终报告必须列出本次撤回的 API')
+        if not pending:
+            if not rows or not final_report:
+                raise ValueError('请用 --final-report 指明该 API 本次 Step 3 失败复测的报告')
+            report = contained(run, final_report)
+            for row in rows:
+                design = row.get('adaptation') or {}
+                if (row.get('next_step') != 'step3' or row.get('execution') != 'fail'
+                        or not design.get('attempt') or design.get('revision_reason')):
+                    raise ValueError(f"{row['api']} 缺少当前 Step 3 的失败复测")
+                verify_evidence(row, run)
+            if report not in {contained(run, row['report']) for row in rows}:
+                raise ValueError('请使用当前适配轮次登记的复测报告')
         for row in rows:
             names.update(api_names(row))
         if any(api_names(row) & names for row in kept):
@@ -351,6 +357,9 @@ def withdraw(run, api, source=None, dry=False, final_report=None):
                 source_delete.remove(f)
                 shared_tests.add(rel)
         delete, updates, reexport, shared = run_material(run, rows, kept, names)
+        for row in rows:
+            npu = row.get('device_validation', {}).get('npu', {})
+            delete.difference_update(contained(run, path) for path in npu.get('artifacts', {}))
         if missing_owners:
             uncertain = set()
             for f in delete:
@@ -387,7 +396,7 @@ def withdraw(run, api, source=None, dry=False, final_report=None):
         stamps = {f: f.stat() for f in delete | source_delete}
         # Durable intent precedes destructive changes. Keep the original task list
         # until all other writers finish; the same command can resume an interruption.
-        if final_report:
+        if final_report and not pending:
             adapt.setdefault('withdrawal-reports', {})[canonical] = str(contained(run, final_report).relative_to(run))
         adapt['withdrawing-api'] = canonical
         write_json(adapt_path, adapt)
@@ -429,7 +438,7 @@ def main():
     parser.add_argument('--run-dir', required=True, type=Path)
     parser.add_argument('--api', required=True)
     parser.add_argument('--source', type=Path, help='Batch branch in an alternate worktree')
-    parser.add_argument('--final-report', help='本批最终失败、验证不足或平台限制的依据（相对运行目录）')
+    parser.add_argument('--final-report', help='该 API 在 Step 3 修改实现后的失败复测报告（相对运行目录）')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     try:

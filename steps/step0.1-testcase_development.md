@@ -1,116 +1,102 @@
-# Step0.1：生成功能用例并完成 NPU 验证
+# Step 0.1：编写用例并在 NPU 上运行
 
-处理 Step0 交来的用例生成任务，以及 Step1 验收后交回的用例修复任务。调用已安装的 `gen-torch-npu-api-ut` 生成或修复功能用例，并由生成器在本次 NPU 环境执行、重跑和交付报告。
+按目标版本 PyTorch 规定的用法编写测试，用本批的 torch-npu 运行，把测试和实际结果交给 Step 1。合法调用在 NPU 上失败时，这条用例就能用于后续适配。
 
-## 输入
+## 输入与入口
 
-| 输入 | 读取内容或用途 |
+| 输入 | 从哪里取，怎样用 |
 |---|---|
-| 本批处理 API 清单 | Step0 交来的补测项，或 Step1 交回的待修复项及原任务标识 |
-| 本次结果文件 | 结果目录下的 `api-loop/result.json`，按 `results[].api` 定位记录 |
-| API 类别 | 前序确定的四类 API 类别，已记录时从 `results[].generator_category` 读取 |
-| API 策略数据库和表名 | 使用调用方交接的表名，或从本次运行目录确定表名，在同一张表查询正名、策略和分类 |
-| Python 解释器 | 沿用调用方提供的解释器和环境加载脚本 |
-| PyTorch 源码 | 定位 API 的完整入口、签名和行为契约 |
-| torch_npu 源码 | 生成器的工作目录，测试写入此仓的 `test/api_supplement/` |
-| 开发分支 | 沿用调用方指定的实际开发分支 |
-| 结果目录 | 保存生成记录、各次 NPU 尝试的快照、报告和原始日志 |
-| 修复问题 | Step1 交回时从对应 `results[].notes` 读取具体问题 |
+| 本批 API 和类别 | 从 `api-loop/result.json` 取 `next_step=step0.1` 的条目。`api_full_name` 是要调用的完整入口，`database_api` 是查询策略用的正名。保留任务标识、顺序和前序确定的四类类别。 |
+| 目标代码和运行环境 | 用本批的 PyTorch 源码确定功能，在指定开发分支的 torch_npu 仓库写测试，用调用方交接的 Python、环境加载脚本和 NPU 执行。 |
+| API文档 | 批量交接或带 `--run-dir` 的单项交接中，`api_doc.path` 为对应API的HTML绝对路径，将其随清单交给生成器 |
+| 返工项 | 从 `results[].notes` 取 Step 1 指出的原调用、预期结果和证据，连同现有用例交给生成器。已有适配方案继续沿用。 |
 
-## 1. 准备生成器输入
-
-逐 API 使用本 skill 的脚本准备交接，`--category` 传前序确定的四类 API 类别。
-
-Step1 交回的 API 直接进入本步修复流程。已有 `generation=generated`、此前的 `execution`、`status` 和 `next_step` 均属于历史进度，不作为拒绝重新调用生成器的条件。保留 API 身份和类别，将 `notes` 中的具体问题与已有测试一起交给生成器。
-
-逐项回应 Step1 点名的功能缺口，用新测试方法和断言说明怎样区分正确与错误实现，重跑后交回 Step1。已有适配方案的项保留原方案；独立调用准备脚本时加 `--repair-results <本次api-loop/result.json>`，批量入口自动读取该记录。
+**AI_LOOP 批量调用。** 从原始运行目录按计划项准备清单。`--plan-step` 填主控计划中的步骤名，`--database` 指向这批任务的策略库。
 
 ```bash
-python3 <api-adaptation安装目录>/scripts/prepare_testcase_handoff.py \
-  --database <API策略数据库绝对路径> --table "<本次策略表名>" --api <results[].api> \
-  --category <计算类|框架类|分布式类|图模式类> --task <原任务标识> --execute-npu
-```
-
-- AI_LOOP 调用可用 `--run-dir <本次运行目录>` 代替 `--table`，按 Step 0 的 venv 自动选表。没有独立任务标识时省略 `--task`。`--execute-npu` 将交接中的 `generation_only` 设为 `false`，本步交付生成并执行 NPU 的任务。
-- 将脚本返回的 `task`、`api`、`database_api`、`api_full_name`、`api_adaptation_type`、`generator_category`、`classification_source` 保存到对应的 `results[]`。
-- `category_is_preliminary` 表示生成器类别如何确定：传了 `--category` 为 `false`，省略时按数据库分类推导，为 `true`。它和 `generation_only` 都是本次调用生成器的参数。
-- 前序类别缺失时记录缺项，交回调用方补齐。策略或可用性已变化时返回 [Step0](step0-testcase_check.md) 重新分流。
-
-## 2. 调用生成器
-
-每个 `api_full_name` 都是一个独立的测试目标。`database_api` 只用来查策略。
-
-独立使用本 skill 时，把第 1 节逐 API 准备好的输入交给生成器，继续执行下文“逐 API 交付”。
-
-### AI_LOOP 批量交接
-
-**准备清单。** 使用主控给的原始运行目录。命令里的 `--plan-step` 填主控计划中的步骤名，例如主控派发的是 `step1`，就填 `step1`。脚本按 `adapt-plan.<主控计划中的步骤名>.task-branches` 的派发顺序逐项核对 Step0 记录，只选出当前 `next_step=step0.1` 的 API。返修和续跑也按当前记录筛选。
-
-脚本会按本次运行的 venv 选取策略表，并为每个选中的 API 执行第 1 节的准备逻辑。
-
-```bash
-python3 <api-adaptation安装目录>/scripts/testcase_batch_handoff.py \
-  --run-dir <本次运行目录> --plan-step <主控计划中的步骤名> --database <数据库绝对路径> \
+python3 <skill目录>/scripts/testcase_batch_handoff.py \
+  --run-dir <本次运行目录> --plan-step <计划项> --database <策略数据库> \
   --write <本次尝试目录>/generator-input.json
 ```
 
-**发送清单。** 命令成功且清单非空时，才调用生成器。把 `generator-input.json` 的绝对路径交给生成器作为本次输入，同时传入原始运行目录、主控计划中的步骤名、核对脚本的绝对路径，以及本轮执行要求或返修问题。
+主会话在派发前用同一脚本及同一 `--run-dir`、`--plan-step`，把 `--write` 换成 `--received <实际收到的整批JSON>`，核对数量、全名和顺序，将结果保存为 `generator-received.json`。核对通过后按原清单逐项派发。
 
-**核对收件。** 生成器在写用例前，用实际收到的 JSON 执行下面的命令。沿用发送时的运行目录和主控计划中的步骤名。
-
-```bash
-python3 <核对脚本绝对路径> \
-  --run-dir <本次运行目录> --plan-step <主控计划中的步骤名> \
-  --received <实际收到的JSON绝对路径>
-```
-
-核对成功后，把输出的 API 数量和按顺序排列的全名保存到本次尝试目录的 `generator-received.json`。核对以 API 入口为单位，测试文件数不参与核对。发现缺项、多项、重复、改名或顺序不一致时，生成器交回差异，待发送方修正并重新交接后再核对。
-
-### 逐 API 交付
-
-读取并执行已安装的 `gen-torch-npu-api-ut/SKILL.md`，逐 API 交付以下内容。
-
-1. 目标及类别。
-   - 使用脚本返回的 `api_full_name` 和 `generator_category`，保留原任务标识。
-   - 生成器根据 API 签名、行为契约和对应类别规范设计用例，已有测试先读取再补缺口。
-   - 修复任务明确交代 `notes` 中的问题，要求修改已有用例，并在新尝试目录重跑受影响的 API。
-2. 工作位置及规范。
-   - 提供本次两份源码、Python 环境、开发分支和结果目录。
-   - 读取目标仓现有的 `test/api_supplement/README.md`，遵循其中的用例规范。
-   - 按生成器现有主文档和类别规范完成自检，包括其要求的仓库 flake8。目标仓要求与模板冲突时，以目标仓为准修复本次用例。
-   - 代码风格检查使用独立工具虚拟环境。按目标仓规范用该环境的 `python -m pip install` 直接下载 flake8 和所需插件，再从目标仓目录用同一解释器执行 `python -m flake8`。测试环境和本批运行时依赖清单只用于执行用例。
-   - 生成器只修改测试，沿用目标仓的命名和报告规范。
-3. 生成与 NPU 测试。
-   - 明确交付“生成用例并在指定 NPU 环境执行”的任务，生成器负责执行、修复测试并重跑。
-   - 符合 API 契约的断言仍失败，或环境使测试无法执行时，由生成器保留实际结果及原因。
-   - 生成器询问是否执行时，由 Step0.1 按本次调用直接确认，继续完成 NPU 测试。
-   - 将自检命令、退出码和输出随执行报告交回，供 Step1 复核并直接复用。
-
-本批需要回填分类时，将生成器反馈和原交接的 `classification_source` 一起传给 `scripts/apply_testcase_feedback.py --database <数据库路径> --table "<本次策略表名>" --feedback <反馈JSON> --torch-npu-source <源码目录>`，仅更新本次表中的正名行。
-
-回填正名行的 `API适配分类` 时，计算类写 `算子类API`，框架类写 `框架类API`，分布式类写 `分布式类API`，图模式类写 `图模式类API`。下次读取该行时，按同一对应关系确定生成器类别。
-
-生成成功后核对实际测试文件，将 `generation=generated` 和 `test_files[]` 写入结果文件。生成失败时记录 `generation=failed` 和 `notes`，继续处理其余 API。
-
-## 3. 保存 NPU 验证材料
-
-以下要求随任务交给生成器。每次实际运行使用结果目录下独立的尝试目录。
-
-### 运行前保存快照
+**单独调用。** 按 API 准备下方交接输入。返工时追加 `--repair-results <本次result.json>`；批量入口会自动带入。
 
 ```bash
-python3 <api-adaptation安装目录>/scripts/npu_handoff.py snapshot \
-  --source <torch_npu源码仓> --api <results[].api> \
-  --test-file <测试文件> --output <本次尝试目录>/snapshot.json
+python3 <skill目录>/scripts/prepare_testcase_handoff.py \
+  --database <策略数据库> --table "<本次策略表名>" --api <完整API> \
+  --category <前序确定的类别> --task <任务标识> --execute-npu
 ```
 
-- 修复已进入过实现适配的用例时，若该项已有 `adaptation`，在快照命令中加 `--results <本次api-loop/result.json>`，把新证据绑定到当前方案。
-- `--test-file` 使用相对 torch_npu 源码仓的路径，多个文件重复传参。
-- 实际依赖的 helper 或数据通过 `--extra-path` 补充，脚本自动计入包的 `__init__.py`。
+可用 `--run-dir <本次运行目录>` 代替 `--table` 按 venv 选表。没有单独的任务标识时省略 `--task`。缺类别时请调用方补齐；前序策略发生变化时回到 [Step 0](step0-testcase_check.md) 核对。
 
-### 生成器执行、修复和保存报告
+## 第一步：按 API 派发生成任务
 
-逐文件执行 unittest。调用方沿用本轮 NPU 虚拟环境、选卡、分布式配置与超时。TEST_FILE 是仓内相对路径，LOG 是该文件本轮的原始日志路径。
+主会话用 `Agent(subagent_type: general-purpose)` 派发，每个生成子代理只处理一个完整 API，生成与返修中的子代理同时最多 6 个。首轮和返工均使用下列派发消息。发送前，把本文「按目标版本的公开用法编写测试」一节正文原样填入末尾占位处，随该 API 的材料一次交齐。
+
+> 只处理 <完整 API 名>。使用 <本项完整交接条目，含类别、API 文档及已有返工意见>、<目标版本源码及开发仓路径>、<指定 NPU 运行环境> 和 <本项尝试目录>。执行已安装的 `gen-torch-npu-api-ut/SKILL.md` 及对应类别规范，按 <本文件绝对路径> 的「单项生成与运行约定」生成用例并完成测试。交回本项快照、报告、退出码和日志；若运行受阻，交回原因及已取得的材料。
+>
+> <按目标版本的公开用法编写测试：填入本节正文，含四条约束和 README、flake8 自检交付要求>
+
+当前层没有 Agent 工具时，将同一条目交上层代发。
+
+## 第二步：逐项收件并送审
+
+每收到一个 API 的测试结果，释放该生成名额，按下方命令登记本项结果，同时继续派发待生成的 API。按 [Step 1](step1-testcase_validation.md) 对本项单开独立只读审核；审核子代理同时最多 6 个。审核名额已满时，本项排队，有空位即送审。两类名额独立，允许 6 个生成与 6 个审核同时进行。
+
+```bash
+python3 <skill目录>/scripts/npu_handoff.py record \
+  --source <torch_npu源码仓> --results <本次result.json> --require-junit \
+  --snapshot <本次尝试目录>/snapshot.json --execution <pass|fail|skip|partial|blocked> \
+  --report <本次报告或阻塞记录> --log <本次原始日志>
+```
+
+无法启动时传 `blocked` 和阻塞记录，可以省略 `--log`。测试或 helper 被修正后，另建目录、重新取快照并执行；同批续跑可复用仍与当前文件一致的材料。
+
+### 登记字段
+
+| `results[]` 字段 | 交给 Step 1 的内容 |
+|---|---|
+| `task`、`api`、`database_api`、`api_full_name`、`generator_category`、`api_adaptation_type`、`classification_source` | 本次任务身份和类别，沿用准备脚本的记录。分类需更正时，将原来源和生成器反馈交 `scripts/apply_testcase_feedback.py`，只更新本次策略表的正名行；计算类对应数据库的 `算子类API`，其余三类沿用原分类对应值。 |
+| `generation`、`test_files[]` | 实际生成状态和仓内文件。正确用例测出实现失败时，登记 `generation=generated`、`execution=fail`。 |
+| `execution`、`report`、`device_validation.npu` | 本轮 NPU 实测结果、相对结果目录的报告路径，以及本次快照和日志。 |
+| `notes`、`next_step` | 记录未完成项、阻塞点或失败调用。已生成项交 `step1`；生成失败记 `generation=failed`，说明原因并继续处理其余 API。 |
+
+## 第三步：根据审核结果裁决
+
+主会话沿用 Step 1 的判定规则处理每项审核意见。确认是用例问题时，只将这个 API 和具体返修原因重新派给生成子代理，复测后再独立审核；有效用例暴露的实现失败按原适配流程处理。
+
+## 单项生成与运行约定
+
+### 按目标版本的公开用法编写测试
+
+涉及设备的 API，以目标版本 PyTorch 在 GPU 上对用户提供的全部功能为应测范围。某项用法要求特定 GPU、驱动或依赖时，保留用例并写明运行前提。设备无关的 API 直接按其公开行为测试。
+
+按派发时指定的生成 skill 和类别规范，将测试写入本批 **torch_npu 源码仓**的 `test/api_supplement/`。NPU 实现位于 op-plugin 时，仍从用户使用的 PyTorch 入口发起调用。
+
+GPU 走公开入口，NPU 走该入口的正式 `transfer_to_npu` 映射或通用 API 的 NPU 分发路径。两端各自准备设备、流和进程，用等价输入、相同的初始状态和调用次序，按同一预期检查这次调用的结果。首轮和返工都遵守以下要求：
+
+- **禁止因为 NPU 缺入口就省略、跳过或提前结束正向用例。** 在测试方法内发起合法调用，让缺失入口的错误出现在本项结果里。环境未就绪时保留用例，记录缺少的运行条件。
+- **禁止在 GPU 上要求成功，却在 NPU 上把同一合法调用的报错写成预期。** 只有上游规定应拒绝这组输入时，才检查相应异常及原因。
+- **禁止用其他入口、测试临时补的映射或替身的成功代替公开调用成功。** 这些手段可以辅助定位问题，原调用及其断言仍要保留。
+- **禁止在返工时把已暴露差异的功能换成更容易通过的检查。** 原用例测的是实际创建、读写或等待，就要继续验证这个操作；查签名、缺参报错只能作为补充。
+
+按 torch_npu 仓库的 `test/api_supplement/README.md` 和 flake8 配置自检，在独立工具环境运行所需插件，交回命令、输出和退出码。生成器负责测试代码，产品实现交后续适配步骤处理。
+
+### 在 NPU 运行并交回证据
+
+每次运行用一个尝试目录。先保存将要执行的测试、helper 和数据的快照。已有 `adaptation` 的项追加 `--results <本次result.json>`，绑定原方案。
+
+```bash
+python3 <skill目录>/scripts/npu_handoff.py snapshot \
+  --source <torch_npu源码仓> --api <完整API> \
+  --test-file <仓内相对路径> --output <本次尝试目录>/snapshot.json
+```
+
+多个文件重复传 `--test-file`，用 `--extra-path` 带上依赖的文件。
+
+加载指定环境，沿用本批选卡、分布式配置和超时。`ATTEMPT` 是尝试目录的绝对路径；按仓内相对路径逐文件运行，保留原进程退出码。
 
 ```bash
 if ASCEND_WORK_PATH="$ATTEMPT" RUN_SUPPLEMENT_API_TESTS=1 "$PYTHON" \
@@ -119,49 +105,4 @@ if ASCEND_WORK_PATH="$ATTEMPT" RUN_SUPPLEMENT_API_TESTS=1 "$PYTHON" \
 printf '%s\n' "$rc" >"$LOG.exit"
 ```
 
-每个文件的 `unittest/<仓内相对路径>/` 保存同次执行的 `junit.xml` 和 `execution-result.json`。沿用已有方式汇总原始日志、各文件退出码与 UT_REPORT.md。进程未启动或中途被终止时记录实际错误及退出码，只归档已生成的材料。
-
-报告工具使用 unittest-xml-reporting 和 lxml。若目标 Python 缺少 xmlrunner，用该 Python 的 `-m pip install --target <独立报告工具目录> unittest-xml-reporting` 安装，并以 NPU_JUNIT_TOOLS 指向该目录。离线机器使用与目标 Python 和架构匹配的 wheel。
-
-1. 每次运行（含重跑），将 `ATTEMPT` 指向本批运行目录下本次尝试目录的绝对路径。生成器加载指定环境后，以 `ASCEND_WORK_PATH="$ATTEMPT" RUN_SUPPLEMENT_API_TESTS=1` 启动指定 Python 测试进程，执行该 API 的全部测试，保存原始输出和退出码。环境及设备按 [NPU 验收条件](step1-testcase_validation.md#npu-验收条件) 核对。
-2. 生成器修正用例后，在新尝试目录重新保存快照并运行。Step1 明确要求修复重跑的项使用新结果，普通同批续跑可复用仍有效的报告。
-3. 将原始日志和生成器的 `UT_REPORT.md` 原样保存到同次尝试目录。生成器交付汇总报告 `test/UT_EXECUTION_REPORT.md` 时，核对其中该 API 的逐用例结果并保存原报告。
-4. 环境使测试无法启动时，保留已生成用例的快照和具体阻塞记录，NPU 记为 `blocked`。
-
-### 登记同次尝试
-
-Step0.1 根据退出码、原始日志和报告中的逐用例结果，确定实际运行状态并登记。
-
-```bash
-python3 <api-adaptation安装目录>/scripts/npu_handoff.py record \
-  --source <torch_npu源码仓> --results <本次api-loop/result.json> \
-  --require-junit --snapshot <本次尝试目录>/snapshot.json --execution <pass|fail|skip|partial|blocked> \
-  --report <本次尝试目录内报告> --log <本次尝试目录内原始日志>
-```
-
-- `blocked` 的 `--report` 指向阻塞记录，可省略 `--log`。
-- 登记失败时先按诊断补齐同次尝试的材料。快照与当前用例不符时，交回生成器重新验证受影响的 API。
-
-## 输出
-
-更新本次 `api-loop/result.json`。下表字段均相对对应 API 的 `results[]`。
-
-| 字段 | 写入内容 |
-|---|---|
-| `api_full_name` | 交给生成器的 API 完整入口 |
-| `api_adaptation_type` | 数据库原分类 |
-| `classification_source` | 分类来源的数据库路径、表名和列名，用于将分类反馈写回原表 |
-| `generator_category` | 本次使用的四类 API 类别 |
-| `generation` | 实际生成状态 |
-| `test_files[]` | 实际测试文件，路径相对 torch_npu 源码仓 |
-| `execution` | 本次 NPU 实际运行状态 |
-| `report` | NPU 报告或阻塞记录，路径相对结果目录 |
-| `device_validation.npu` | 登记脚本写入的快照、报告、原始日志及文件校验信息 |
-| `notes` | 生成失败、验证受阻或未完成项的具体说明 |
-| `next_step` | 用例生成成功后记为 `step1` |
-
-本步记录功能用例的生成及 NPU 结果，内存、精度、确定性的补测需求由 Step1 评估。各次尝试的材料保留在结果目录。
-
-## 4. 交付下一步
-
-本批 API 处理完毕后，将已生成用例的 API 清单、结果文件路径及未完成项交给 [Step1](step1-testcase_validation.md)。生成失败项保留具体原因，交回调用方。GPU 验证及本批 `api-status` 更新由 Step1 完成。
+保存本次的原始日志、退出码、生成器的 UT 报告，以及 `unittest/<仓内相对路径>/` 下的 `junit.xml` 和 `execution-result.json`。生成器提供汇总报告时保留原件和该 API 的逐例结果。报告工具依赖 xmlrunner 和 lxml；缺少时用目标解释器将匹配版本装入独立目录，并设置 `NPU_JUNIT_TOOLS`。运行中断时保留实际取得的材料。

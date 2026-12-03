@@ -8,6 +8,7 @@ import tempfile
 
 from adaptation_target import run_target
 from prepare_testcase_handoff import full_entry, prepare
+from api_documentation import documentation_for
 
 
 def read_json(path):
@@ -42,7 +43,7 @@ def pending(run, step):
     return selected
 
 
-def verify(selected, items):
+def verify(selected, items, run=None):
     if not isinstance(items, list):
         raise ValueError('生成器输入应为逐 API 交接数组')
     expected = [(task, row['api'], full_entry(row['api'])) for task, row in selected]
@@ -52,6 +53,11 @@ def verify(selected, items):
         extra = [item for item in received if item not in expected]
         raise ValueError(f'计划要求 {len(expected)} 项，生成器收到 {len(received)} 项；'
                          f'缺项={missing}，额外或被改名的项={extra}。逐项检查重复和顺序。')
+    if run is not None:
+        for (task, row), item in zip(selected, items):
+            expected_doc = documentation_for(run, row['api'], database_api=item.get('database_api'), task=task)
+            if item.get('api_doc') != expected_doc:
+                raise ValueError(f'{row["api"]}: 生成器收到的 API 文档缺失或与本次映射不一致')
     return [name for _, _, name in received]
 
 
@@ -87,11 +93,12 @@ def main():
             items = []
             for task, row in selected:
                 item = prepare(args.database, row['api'], task, table=target[0],
-                               category=row.get('generator_category'), generation_only=False, repair_entry=row)
+                               category=row.get('generator_category'), generation_only=False, repair_entry=row,
+                               run_dir=args.run_dir)
                 items.append(item)
         else:
             items = read_json(args.received)
-        names = verify(selected, items)
+        names = verify(selected, items, args.run_dir)
         if args.write:
             write_request(args.write, items)
         print(json.dumps({'count': len(names), 'api_full_names': names}, ensure_ascii=False))
