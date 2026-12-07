@@ -117,10 +117,26 @@ def main():
                 raise RuntimeError('No usable NVIDIA GPU; CUDA validation cannot fall back to CPU')
         python = root / 'venv/bin/python'
         install_log = evidence / 'install.log'
-        commands = [[sys.executable, '-m', 'venv', str(root / 'venv')],
-                    [str(python), '-m', 'pip', 'install', '-r', 'requirements.txt'],
-                    [str(python), '-m', 'pip', 'install', '--upgrade', *(['--pre'] if '/nightly/' in manifest['torch_index'] else []), manifest['torch_requirement'], '--index-url', manifest['torch_index'], '-c', 'requirements.txt'],
-                    [str(python), '-m', 'pip', 'check']]
+        pip_install = [str(python), '-m', 'pip', 'install']
+        target_requirements = manifest.get('target_requirements', [])
+        source_requirements = 'requirements.txt'
+        if target_requirements:
+            # Install target-runtime packages with torch from the same CUDA
+            # index. Portable dependencies are installed from PyPI first.
+            source_requirements = 'portable-requirements.txt'
+            (root / source_requirements).write_text(
+                ''.join(f'{name}=={version}\n' for name, version in manifest['packages'].items()
+                        if name not in target_requirements),
+                encoding='utf-8',
+            )
+        commands = [
+            [sys.executable, '-m', 'venv', str(root / 'venv')],
+            [*pip_install, '-r', source_requirements],
+            [*pip_install, '--upgrade', *(['--pre'] if '/nightly/' in manifest['torch_index'] else []),
+             manifest['torch_requirement'], *target_requirements, '--index-url', manifest['torch_index'],
+             '-c', 'requirements.txt'],
+            [str(python), '-m', 'pip', 'check'],
+        ]
         os.environ.update(PYTHONNOUSERSITE='1', TORCH_DEVICE_BACKEND_AUTOLOAD='0', RUN_SUPPLEMENT_API_TESTS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
         os.environ.pop('PYTHONPATH', None)
         if manifest['device'] == 'cpu':
@@ -135,6 +151,9 @@ def main():
         report['environment'] = json.loads(envfile.read_text())
         import re
         actual = {re.sub(r'[-_.]+', '-', k).lower(): v for k, v in report['environment']['packages'].items()}
+        if (any(name not in actual for name in target_requirements)
+                or ('triton' in target_requirements and 'triton-ascend' in actual)):
+            raise RuntimeError('Target CUDA Triton is missing or the NPU distribution was installed')
         drift = {n: {'expected': v, 'actual': actual.get(n)} for n, v in manifest['packages'].items() if actual.get(n) != v}
         if drift:
             save(evidence / 'dependency-drift.json', drift)

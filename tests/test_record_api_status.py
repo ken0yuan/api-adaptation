@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from record_api_status import record_status
@@ -24,6 +25,9 @@ def write_coverage(snapshot, api, filename):
 
 class StatusTests(unittest.TestCase):
     def setUp(self):
+        reviewer = patch("record_api_status.has_review", return_value=True)
+        reviewer.start()
+        self.addCleanup(reviewer.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -58,6 +62,12 @@ class StatusTests(unittest.TestCase):
         result = record_status(self.adapt, self.db, self.results)
         self.assertEqual(hashlib.sha256(self.db.read_bytes()).hexdigest(), self.digest)
         return result
+
+    def test_pass_waits_for_independent_review(self):
+        with patch("record_api_status.has_review", return_value=False):
+            result = self.run_status('pass')
+        self.assertEqual(result['next_steps']['torch.foo'], 'step1')
+        self.assertEqual(result['api-status']['torch.foo'], '补充testcase')
 
     def test_generation_initializes_run_status_without_database_write(self):
         result = self.run_status('not_run')

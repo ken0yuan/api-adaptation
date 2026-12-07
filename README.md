@@ -34,7 +34,7 @@ api-adaptation/
 
 ## 一个 API 怎样走到交付
 
-以上面的 `flex_attention` 为例，Step 0 先查本次版本表里的策略。需要补用例时，Step 0.1 把完整 API 名、类别和文档交给同级的 [gen-torch-npu-api-ut](../gen-torch-npu-api-ut/README.md)，把生成的测试写入开发分支的 `test/api_supplement/` 并运行。随后 Step 1 审查场景是否测全、断言是否验证了声称的用法。[策略查询](steps/step0-testcase_check.md) · [生成与运行](steps/step0.1-testcase_development.md) · [用例验收](steps/step1-testcase_validation.md)
+以上面的 `flex_attention` 为例，Step 0 先查本次版本表里的策略。需要补用例时，Step 0.1 把完整 API 名、类别和文档交给同级的 `gen-torch-npu-api-ut`，把生成的测试写入开发分支的 `test/api_supplement/` 并运行。随后 Step 1 审查场景是否测全、断言是否验证了声称的用法。[策略查询](steps/step0-testcase_check.md) · [生成与运行](steps/step0.1-testcase_development.md) · [用例验收](steps/step1-testcase_validation.md)
 
 | 审核时看到什么 | 下一步 |
 | --- | --- |
@@ -54,4 +54,4 @@ api-adaptation/
 
 ## 协同开发
 
-参与生成器开发时，可在[审核子技能的场景注意事项](subskill/review-torch-npu-api-ut/SKILL.md#场景审核注意事项)补充容易漏测的输入或行为。分类规则、适配参考和代码示例的维护位置见[协同开发指南](../AI_LOOP/docs/collaborative-development.md)。
+参与生成器开发时，可在[审核子技能的场景注意事项](subskill/review-torch-npu-api-ut/SKILL.md#场景审核注意事项)补充容易漏测的输入或行为。分类规则、适配参考和代码示例的维护位置见[协同开发指南](../AI_LOOP/docs/references-development/collaborative-development.md)。

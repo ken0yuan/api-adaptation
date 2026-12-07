@@ -12,6 +12,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
+from step1_review import has_review
 from adaptation_target import run_target, strategy_table
 from npu_handoff import entry_for, evidence_path, file_hash, mark_for_repair, record_lock, verify_evidence
 from prepare_testcase_handoff import representative
@@ -84,6 +85,13 @@ def coverage_problem(entry, run):
     expected = npu.get('artifacts', {}).get(npu['snapshot'], digest)
     if review.get('api') != entry['api'] or review.get('snapshot_sha256') != digest or expected != digest:
         return '功能核对记录与本次 API 或快照不符'
+    try:
+        reviewed = has_review(entry, run)
+    except FileNotFoundError as exc:
+        missing = Path(exc.filename).name if exc.filename else str(exc)
+        return f'待 Step 1 补齐审核材料：缺少 {missing}'
+    if not reviewed:
+        return '待 Step 1 收到与当前快照、派审原文一致的独立 Explore 审核结果'
     features = review.get('features')
     if not isinstance(features, list) or not features:
         return '缺少逐功能核对记录'

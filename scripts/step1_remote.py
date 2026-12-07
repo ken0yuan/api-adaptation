@@ -32,26 +32,32 @@ def normalize(name):
 
 def inventory(python):
     code = '''import importlib.metadata as m,json,sys
+import re
 r=[]
-for d in m.distributions():
+packages = list(m.distributions())
+if len(sys.argv) > 1:
+ packages += [d for d in m.distributions(path=sys.argv[1:])
+              if re.sub(r'[-_.]+', '-', d.metadata['Name']).lower() == 'triton-ascend']
+for d in packages:
  try: direct=json.loads(d.read_text('direct_url.json') or '{}')
  except Exception: direct={}
  r.append({'name':d.metadata['Name'],'version':d.version,'direct':direct,'requires':d.requires or []})
 print(json.dumps({'python':list(sys.version_info[:3]),'packages':r}))'''
-    # Only the source site-packages baseline plus pre-existing PYTHONPATH
-    # entries (CANN python packages needed for exclusion detection) may enter
-    # the GPU export: strip just the NPU triton-ascend overlay injected by
-    # env.sh so it can never reach the GPU requirements.
-    clean_env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
-    overlay = os.environ.get('PYTHONPATH')
-    if overlay:
-        kept_parts = [p for p in overlay.split(os.pathsep) if 'npu-inductor' not in p]
-        if kept_parts:
-            clean_env['PYTHONPATH'] = os.pathsep.join(kept_parts)
-    return json.loads(subprocess.check_output([str(python), '-c', code], text=True, env=clean_env))
+    # Keep the NPU-only overlay out of portable dependencies, while detecting
+    # triton-ascend there so the CUDA export can request its counterpart.
+    clean_env = os.environ.copy()
+    paths = clean_env.pop('PYTHONPATH', '').split(os.pathsep)
+    npupaths = [p for p in paths if 'npu-inductor' in Path(p).parts]
+    portable_paths = [p for p in paths if p and p not in npupaths]
+    if portable_paths:
+        clean_env['PYTHONPATH'] = os.pathsep.join(portable_paths)
+    output = subprocess.check_output([str(python), '-c', code, *npupaths], text=True, env=clean_env)
+    return json.loads(output)
 
 
 def portable_exclusion(item, name, exclude):
+    if name == 'triton-ascend':
+        return 'NPU Triton; CUDA exports request Triton from the target runtime'
     if name in {'torch', 'torch-npu', 'torchvision', 'torchaudio', 'torch-musa', 'triton'} or name.startswith('nvidia-'):
         return 'Replaced by target PyTorch runtime'
     if name in exclude:
@@ -222,13 +228,48 @@ def export_inputs(config, data, manifest=None, *, legacy_subset=False):
     return entries, files, hashes, handoff
 
 
+def gpu_test_pins(config):
+    if not config.get('run_dir'):
+        return {}
+    path = Path(config['run_dir']) / 'requirements.txt'
+    if not path.is_file():
+        return {}
+    from pip._vendor.packaging.requirements import Requirement
+    pins = {}
+    for line in path.read_text(encoding='utf-8').splitlines():
+        spec, _, comment = line.partition('#')
+        if comment.strip() != 'gpu-test':
+            continue
+        req = Requirement(spec.strip())
+        name = normalize(req.name)
+        versions = list(req.specifier)
+        if (req.marker or req.extras or len(versions) != 1 or versions[0].operator != '=='
+                or '*' in versions[0].version):
+            raise ValueError(f'{path}: expected {name}==version for GPU test')
+        version = versions[0].version
+        if pins.setdefault(name, version) != version:
+            raise ValueError(f'{path}: conflicting GPU test pins for {name}')
+    return pins
+
+
 def prepare(config, output):
     root = Path(config['source_root']).resolve()
     results = json.loads(Path(config['results']).read_text(encoding='utf-8'))
     entries, files, hashes, handoff = export_inputs(config, results)
     inv = inventory(config['source_python'])
-    kept, omitted = portable_packages(inv['packages'], {normalize(k): v for k, v in config.get('exclude_packages', {}).items()})
+    exclude = {normalize(k): v for k, v in config.get('exclude_packages', {}).items()}
+    kept, omitted = portable_packages(inv['packages'], exclude)
     device = config.get('device', 'cuda')
+    target_requirements = []
+    if device == 'cuda':
+        pins = gpu_test_pins(config)
+        npu_triton_pin = pins.pop('triton-ascend', None)
+        if (npu_triton_pin is not None or 'triton-ascend' in exclude
+                or any(normalize(item['name']) == 'triton-ascend' for item in inv['packages'])):
+            # The CUDA PyTorch wheel supplies the version constraint.
+            target_requirements.append('triton')
+        kept.update(pins)
+        omitted = [item for item in omitted if normalize(item['name']) not in pins]
     index, requirement = gpu_target(config)
     if '/nightly/' not in index:
         source_torch = next((pkg['version'] for pkg in inv['packages'] if normalize(pkg['name']) == 'torch'), None)
@@ -238,6 +279,8 @@ def prepare(config, output):
                 'python_minor': inv['python'][:2], 'torch_index': index, 'torch_requirement': requirement,
                 'packages': kept, 'excluded_packages': omitted, 'files': hashes, 'results': entries,
                 'timeout_per_file': int(config.get('timeout_per_file', 300)), 'install_timeout': int(config.get('install_timeout', 1800))}
+    if target_requirements:
+        manifest['target_requirements'] = target_requirements
     if handoff:
         manifest['npu_handoff'] = True
         selected = {entry['api'] for entry in entries}
@@ -259,7 +302,10 @@ def prepare(config, output):
         stage = Path(temp) / 'export'
         stage.mkdir()
         write_json(stage / 'manifest.json', manifest)
-        (stage / 'requirements.txt').write_text(''.join(n + '==' + v + '\n' for n, v in sorted(kept.items())))
+        requirements = [name + '==' + version for name, version in sorted(kept.items())]
+        requirements.extend(name for name in target_requirements if name not in kept)
+        (stage / 'requirements.txt').write_text(
+            ''.join(line + '\n' for line in requirements), encoding='utf-8', newline='\n')
         with zipfile.ZipFile(stage / 'bundle.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
             for name, path in files.items():
                 content = path.read_bytes()

@@ -34,6 +34,48 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(len(omitted), 3)
         self.assertTrue(all(e['reason'] for e in omitted))
 
+    def test_cuda_export_maps_triton_ascend_to_unpinned_triton(self):
+        import zipfile
+
+        result_path = self.root / 'result.json'
+        result_path.write_text('{"results": []}', encoding='utf-8')
+        config = {
+            'source_root': str(self.root), 'source_python': sys.executable,
+            'results': str(result_path),
+            'torch_index': 'https://download.pytorch.org/whl/nightly/cu132',
+        }
+        inv = {'python': [3, 11], 'packages': [
+            {'name': 'Triton_Ascend', 'version': '3.6.0.post2'},
+            {'name': 'sympy', 'version': '1.14.0'},
+        ]}
+        with patch.object(controller, 'inventory', return_value=inv), \
+                patch.object(controller, 'export_inputs', return_value=([], {}, {}, False)):
+            output = self.root / 'cuda-export'
+            manifest = controller.prepare(config, output)
+            self.assertEqual(manifest['target_requirements'], ['triton'])
+            self.assertEqual(manifest['packages'], {'sympy': '1.14.0'})
+            with zipfile.ZipFile(output / 'bundle.zip') as bundle:
+                self.assertEqual(bundle.read('requirements.txt'), b'sympy==1.14.0\ntriton\n')
+
+            config.update(device='cpu', torch_index='https://download.pytorch.org/whl/nightly/cpu')
+            output = self.root / 'cpu-export'
+            manifest = controller.prepare(config, output)
+            self.assertNotIn('target_requirements', manifest)
+            self.assertEqual((output / 'requirements.txt').read_text(), 'sympy==1.14.0\n')
+
+    def test_inventory_keeps_triton_overlay_as_mapping_input_only(self):
+        overlay = self.root / 'npu-inductor' / 'packages'
+        for dirname, name in (('triton_ascend-3.6.0.dist-info', 'triton-ascend'),
+                              ('npu_overlay_only-1.0.dist-info', 'npu-overlay-only')):
+            meta = overlay / dirname
+            meta.mkdir(parents=True)
+            (meta / 'METADATA').write_text(f'Name: {name}\nVersion: 3.6.0\n', encoding='utf-8')
+        with patch.dict(os.environ, {'PYTHONPATH': str(overlay)}):
+            packages = controller.inventory(sys.executable)['packages']
+        names = {controller.normalize(p['name']) for p in packages}
+        self.assertIn('triton-ascend', names)
+        self.assertNotIn('npu-overlay-only', names)
+
     def test_unknown_local_dependency_cannot_silently_disappear(self):
         with self.assertRaisesRegex(ValueError, 'portable replacements'):
             controller.portable_packages([{'name': 'private-helper', 'version': '1', 'direct': {'url': 'file:///private/helper'}}], {})

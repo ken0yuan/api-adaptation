@@ -2,6 +2,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tarfile
@@ -230,6 +231,7 @@ class WslTests(unittest.TestCase):
 
     def test_fresh_handoff_registers_before_pr_and_stale_return_cannot_overwrite(self):
         from record_api_status import gpu_request_problem
+        from step1_review import DESCRIPTION, make_prompt
         from test_record_api_status import write_coverage
 
         run = self.root / 'AI_LOOP/data/run_data/batch'
@@ -253,12 +255,47 @@ class WslTests(unittest.TestCase):
         row = dict(api=api, test_files=[self.file], execution='fail', report='report', device_validation={'npu': npu})
         write_json(result, {'results': [row]})
         inventory = dict(python=[3, 11], packages=[])
-        with patch('step1_remote.inventory', return_value=inventory):
+        claude_dir = self.root / 'claude'
+        with patch('step1_remote.inventory', return_value=inventory), \
+             patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(claude_dir)}):
             with self.assertRaisesRegex(ValueError, 'Step 1'):
                 request(cfg, out)
             self.assertFalse((out/'step1-request.json').exists())
             write_coverage(snap, api, self.file)
-            write_json(result, {'results': [row]})
+            with self.assertRaisesRegex(ValueError, r'Step 1.*缺少 basic_information\.json'):
+                request(cfg, out)
+            self.assertFalse((out/'step1-request.json').exists())
+
+            (run/'requirements.txt').write_text('torch\n', encoding='utf-8')
+            write_json(run/'basic_information.json', {
+                'venv': 'data/venv/python-3.11.17',
+                'pytorch_version': '2.17.0a0',
+                'pytorch_source': str(self.root / 'pytorch'),
+                'torch_npu_latest_source': str(self.source),
+            })
+            with self.assertRaisesRegex(ValueError, '独立 Explore 审核'):
+                request(cfg, out)
+            self.assertFalse((out/'step1-request.json').exists())
+            prompt = make_prompt(row, run)
+            session = claude_dir / 'projects/workspace/session'
+            child = session / 'subagents/agent-review'
+            child.parent.mkdir(parents=True)
+            write_json(child.with_suffix('.meta.json'), dict(agentType='Explore', finished=True,
+                                                           description=DESCRIPTION, toolUseId='review-call'))
+            child_events = [
+                dict(type='user', message=dict(content=prompt)),
+                dict(type='assistant', message=dict(content=[dict(type='text', text='coverage reviewed')])),
+            ]
+            child.with_suffix('.jsonl').write_text(
+                ''.join(json.dumps(event) + '\n' for event in child_events), encoding='utf-8')
+            parent_events = [
+                dict(type='tool_use', name='Agent', id='review-call',
+                     input=dict(subagent_type='Explore', description=DESCRIPTION, prompt=prompt)),
+                dict(type='tool_result', tool_use_id='review-call', content='coverage reviewed'),
+            ]
+            session.with_suffix('.jsonl').write_text(
+                ''.join(json.dumps(dict(sessionId=session.name, message=dict(content=[event]))) + '\n'
+                        for event in parent_events), encoding='utf-8')
             ticket = request(cfg, out)
             self.assertEqual(request(cfg, out)['request_id'], ticket['request_id'])
         row = json.loads(result.read_bytes())['results'][0]

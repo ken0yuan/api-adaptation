@@ -21,10 +21,15 @@ python3 <skill目录>/scripts/npu_handoff.py verify \
 
 ## 第一步：独立列出应测用法
 
-首次验收，以及目标版本、测试或 helper 变化后，使用 `Agent(subagent_type: Explore)` 开干净的只读会话，调用[用例审核 subskill](../subskill/review-torch-npu-api-ut/SKILL.md)。Step 0.1 每交回一个 API 的测试结果，就为该完整入口单开一次审核；返工复测后也由新的审核员逐项审核。独立复查已有用例时可批量派审，逐个完整入口返回结论。当前层没有 Agent 工具时，请上层原样代发。按 `api-loop/result.json` 的 `results[]` 逐项准备清单：传 `api_full_name` 和本次生成用例采用的 `generator_category`。旧结果缺类别时，从同一 API 的生成交接清单补取。按 `classification_source` 指定的库、表和 `database_api` 读取已有的三级分类；缺项标“未提供”。从本次 `adapt-information.json.api-docs` 取对应 HTML，将路径解析成绝对路径。
+Step 0.1 送审或返工复审时，每个完整 API 单开一次只读 Explore 会话。用下面的命令生成该次派审的全文：
 
-> 读取并执行 `<api-adaptation 安装目录>/subskill/review-torch-npu-api-ut/SKILL.md`。目标版本、源码目录和设备范围：<版本、路径、设备>。本次审核条目（Step 0.1 送审只填当前 API 一行；独立复查已有用例时可填多行）：<完整 API 名｜生成类别｜三级分类｜HTML 绝对路径｜测试及 helper 路径｜JUnit 或日志路径>。先读文档和源码，按类别和场景核对适用的审核注意事项，再查用例与运行证据。按完整 API 名和类别返回应测场景、断言及证据位置、漏项和最小补测建议。
-> 请分别给出“场景覆盖是否全面”和“断言是否符合所述用法”两项结论，指出具体漏测的输入或有偏差的断言位置。
+```bash
+python3 "$SKILL_DIR/scripts/step1_review.py" --run "$RUN" --api "$API"
+```
+
+调用 `Agent(subagent_type: Explore)`，description 填“审核单个 API 的测试用例”，prompt 原样传入命令输出。当前层没有 Agent 工具时由上层原样代发。只交 API、类别、版本、设备、官方文档、源码、测试与 helper、JUnit 和原始日志。不得传递已有支持结论、平台限制判断、已排除场景或建议去向，不附生成报告、覆盖表、状态文件，也不要让审核员确认某个预判。原始报错照实保留。与本批验收无关的独立静态复查仍可逐项或批量进行。
+
+NPU 跑完先登记 execution、快照和原始证据。等本次独立审核返回后再填写覆盖表、同步支持状态；状态脚本核对 Claude Code 留存的派审原文和对应工具返回。返工产生新快照后重新派审。
 
 等审核员交回清单，再由 Step 1 作决定。沿 API 的 YAML（如有）、签名、docstring 及说明行为的注释核对：每个会改变调用结果的条件是否在清单里？没有对应测试的用法也要留下。漏审了某个 API 就补审；对未采纳的发现，写明能推翻它的源码或实际断言。
 

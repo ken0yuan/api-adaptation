@@ -5,6 +5,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from npu_handoff import load, record, repair, snapshot, start_design
@@ -15,6 +16,9 @@ from test_record_api_status import write_coverage
 
 class AdaptationWorkflowTests(unittest.TestCase):
     def setUp(self):
+        reviewer = patch("record_api_status.has_review", return_value=True)
+        reviewer.start()
+        self.addCleanup(reviewer.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.run = Path(temp.name).resolve()
