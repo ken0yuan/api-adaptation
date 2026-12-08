@@ -17,7 +17,7 @@ from npu_handoff import verify_evidence
 from prepare_adapt_information import prepare
 from prepare_development_branch import prepare as prepare_branch
 from publish_pr import check_gpu_evidence, delivery_status
-from reconcile_prs import finish_merged
+from reconcile_prs import reconcile
 
 
 class WithdrawTests(unittest.TestCase):
@@ -45,7 +45,17 @@ class WithdrawTests(unittest.TestCase):
         self.repo.mkdir(parents=True)
         w.git(self.repo, 'init', '-q', '-b', 'master')
         (self.repo/'base').write_text('base')
+        plugin_upstream = self.root / 'plugin-upstream'
+        plugin_upstream.mkdir()
+        w.git(plugin_upstream, 'init', '-q', '-b', 'main')
+        w.git(plugin_upstream, '-c', 'user.name=fixture', '-c', 'user.email=test@invalid',
+              '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'plugin baseline')
+        w.git(self.repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q',
+              str(plugin_upstream), 'third_party/op-plugin')
+        plugin = self.repo / 'third_party/op-plugin'
+        w.git(plugin, 'remote', 'rename', 'origin', 'upstream')
         self.commit('base')
+        w.git(self.repo, 'update-ref', 'refs/remotes/upstream/master', 'HEAD')
         self.basic = self.run/'basic_information.json'
         self.adapt = self.run/'adapt-information.json'
         self.result = self.loop/'result.json'
@@ -55,7 +65,9 @@ class WithdrawTests(unittest.TestCase):
         self.classification.parent.mkdir()
         self.classification.write_text('{"api":"torch.a"}\n')
         self.put(self.basic, {'venv':'data/venv/python-3.11','problem-description':'API `torch.alias` and `torch.b`',
-                              'torch_npu_latest_source':'data/source_code/torch_npu'})
+                              'torch_npu_latest_source':'data/source_code/torch_npu',
+                              'op_plugin_source':plugin.relative_to(self.root).as_posix(),
+                              'op_plugin_commit':w.git(plugin, 'rev-parse', 'HEAD')})
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute('CREATE TABLE "API支持数据" ("API名称", "API真正名字", "本地是否适配", "是否对外", "是否支持", "适配策略")')
             db.executemany('INSERT INTO "API支持数据" VALUES (?,?,"是","是","未提供","补充testcase")',
@@ -233,9 +245,26 @@ class WithdrawTests(unittest.TestCase):
         # Invoke only the local receipt consumer, with a fixture remote response.
         remote={'head':{'ref':self.branch,'sha':old['commit'],'repo':{'full_name':old['fork']}},
                 'base':{'repo':{'full_name':old['repository']}}}
-        with self.assertRaisesRegex(ValueError,'撤项'):
-            finish_merged(self.db,self.mapping,pr,old,remote)
+        remote.update(number=1, merged=True)
+        remote['base']['ref'] = 'master'
+        result = reconcile(root=self.root, viewer=lambda record: remote)
+        self.assertFalse(result['complete'])
+        self.assertIn('撤项',result['pending'][0]['reason'])
         self.checked()
+
+    def test_scoped_receipt_and_merged_sibling_block_withdrawal(self):
+        folder = self.run/'opplugin'
+        folder.mkdir()
+        self.put(folder/'pr.json',dict(head=self.branch, repository='Ascend/op-plugin', number=1))
+        index = self.run.parent.parent/'pr-tracking.json'
+        self.put(index,[{'pr_status':'merged_pending','run_data':self.run.relative_to(self.root).as_posix()}])
+        before = self.adapt.read_bytes()
+        with self.assertRaisesRegex(ValueError,'already merged'):
+            self.withdraw('torch.a')
+        self.assertEqual(self.adapt.read_bytes(),before)
+        index.unlink()
+        result = self.withdraw('torch.a')
+        self.assertTrue(result['refresh_original_pr'])
 
     def test_path_escape_rejected_before_any_edit(self):
         self.rows[0]['test_files']=['../outside.py']
@@ -249,6 +278,21 @@ class WithdrawTests(unittest.TestCase):
             self.withdraw('torch.a')
         self.assertEqual(before,self.adapt.read_bytes())
         self.checked()
+
+    def test_withdrawal_checks_both_repositories_issue_drafts_and_locks(self):
+        from contextlib import nullcontext
+        urls = []
+        for slot in ('torchnpu', 'opplugin'):
+            url = 'https://gitcode.com/org/' + slot + '/issues/7'
+            self.put(self.run / slot / 'issue.json', {'url': url})
+            (self.run / slot / 'issue-body.md').write_text('torch.a and torch.b')
+            urls.append(url)
+        with patch.object(w, 'issue_lock', side_effect=lambda *args: nullcontext()) as locks:
+            preview = w.withdraw(self.run, 'torch.a', dry=True, final_report=self.rows[0]['report'])
+        self.assertEqual({args.args[1] for args in locks.call_args_list}, set(urls))
+        self.assertEqual(set(preview['drafts_naming_api']), {'torchnpu/issue-body.md', 'opplugin/issue-body.md'})
+        with self.assertRaisesRegex(ValueError, 'Regenerate shared draft'):
+            w.withdraw(self.run, 'torch.a', final_report=self.rows[0]['report'])
 
     def test_cli_retains_changed_source_and_shared_draft(self):
         changed = self.repo / self.rows[0]['test_files'][0]

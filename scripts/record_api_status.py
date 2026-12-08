@@ -194,12 +194,36 @@ def gpu_request_problem(entry, run):
     return None
 
 
-def record_status(adapt_information, database, results, *, table=None, api=None, decision=None):
+def publish_repositories(run, selected):
+    slots = ('torchnpu', 'opplugin')
+    selected = set(selected)
+    if not selected or selected.difference(slots):
+        raise ValueError('发布目标必须是 torchnpu 或 opplugin')
+    started = set()
+    closed = False
+    for directory in (run, *(run / name for name in slots)):
+        for filename in ('pr.json', 'publish-state.json'):
+            path = directory / filename
+            if path.is_file():
+                if directory == run:
+                    repo = read_object(path)['repository'].lower()
+                    started.add('opplugin' if repo.endswith('/op-plugin') else 'torchnpu')
+                else:
+                    started.add(directory.name)
+                if filename == 'pr.json' and read_object(path).get('cleanup-completed'):
+                    closed = True
+    if closed and selected - started:
+        raise ValueError('批次已回填，不能追加发布仓库')
+    return [name for name in slots if name in selected or name in started]
+
+
+def record_status(adapt_information, database, results, *, table=None, api=None, decision=None,
+                  repositories=None):
     with record_lock(Path(results).resolve()):
-        return _record_status(adapt_information, database, results, table=table, api=api, decision=decision)
+        return _record_status(adapt_information, database, results, table=table, api=api, decision=decision, repositories=repositories)
 
 
-def _record_status(adapt_information, database, results, *, table, api, decision):
+def _record_status(adapt_information, database, results, *, table, api, decision, repositories):
     adapt_path, results_path = Path(adapt_information).resolve(), Path(results).resolve()
     target = run_target(adapt_path.parent)
     table = strategy_table(table, target[0] if target else None)
@@ -216,6 +240,7 @@ def _record_status(adapt_information, database, results, *, table, api, decision
         raise ValueError('adapt-information缺少task-branches数组')
     statuses = dict(adapt.get('api-status', {}))
     changes, routes = {}, {}
+    delivered = 0
     pending_adaptations = {}
     pending_coverage = {}
     pending_gpu = {}
@@ -310,6 +335,10 @@ def _record_status(adapt_information, database, results, *, table, api, decision
             else:
                 entry['next_step'] = 'step1' if entry.get('generation') == 'generated' else 'step0.1'
             changes[name], routes[name] = status, entry['next_step']
+            reused_support = (strategy == '已支持' and entry.get('strategy', strategy) == '已支持'
+                              and execution == 'not_run' and not entry.get('adaptation') and not entry.get('test_files'))
+            if entry['next_step'] == 'step4' and (execution == 'pass' or reused_support):
+                delivered += 1
     for name, route in pending_adaptations.items():
         statuses[name] = changes[name] = '待适配'
         routes[name] = route
@@ -317,10 +346,18 @@ def _record_status(adapt_information, database, results, *, table, api, decision
         statuses[name] = changes[name] = status
         routes[name] = route
     adapt['api-status'] = statuses
+    if repositories is not None:
+        if (adapt.get('withdrawing-api') or not allowed or set(routes) != allowed
+                or any(route != 'step4' for route in routes.values())
+                or delivered != len(entries)):
+            raise ValueError('本批 API 尚未全部交付，无法登记发布仓库')
+        adapt['publish-repositories'] = publish_repositories(adapt_path.parent, repositories)
     write_object(results_path, result)
     write_object(adapt_path, adapt)
     response = {'status': 'API_STATUS_RECORDED', 'api-status': changes, 'next_steps': routes,
                 'pending_coverage': pending_coverage}
+    if repositories is not None:
+        response['publish-repositories'] = adapt['publish-repositories']
     if pending_gpu:
         response['pending_gpu'] = pending_gpu
     return response
@@ -336,6 +373,8 @@ def main():
     parser.add_argument('--decision', choices=('approve', 'rework', 'revise'))
     parser.add_argument('--reason', help='复核依据或需要修订的具体原因')
     parser.add_argument('--snapshot', help='实际复核的本轮 NPU 快照')
+    parser.add_argument('--publish-repository', choices=('torchnpu', 'opplugin'), action='append',
+                        help='Step 4 整批交付时登记实际修改的仓库，可重复')
     args = parser.parse_args()
     decision = None
     if any((args.api, args.decision, args.reason, args.snapshot)):
@@ -346,7 +385,7 @@ def main():
         decision = (args.decision, args.reason, args.snapshot)
     try:
         result = record_status(args.adapt_information, args.database, args.results, table=args.table,
-                               api=args.api, decision=decision)
+                               api=args.api, decision=decision, repositories=args.publish_repository)
     except (ValueError, KeyError, TypeError, OSError, sqlite3.Error) as error:
         print('API_STATUS_FAILED: ' + str(error), file=sys.stderr)
         return 1

@@ -86,20 +86,26 @@ GPU 走公开入口，NPU 走该入口的正式 `transfer_to_npu` 映射或通�
 
 ### 在 NPU 运行并交回证据
 
+AI_LOOP 任务从 AI_LOOP 根目录执行下面一行，`RUN` 为批次目录。独立调用时激活调用方指定的环境。快照和用例都在同一 shell 中运行。
+
+```bash
+source "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["activate"])' "$RUN/basic_information.json")" || exit 1
+```
+
 每次运行用一个尝试目录。先保存将要执行的测试、helper 和数据的快照。已有 `adaptation` 的项追加 `--results <本次result.json>`，绑定原方案。
 
 ```bash
-python3 <skill目录>/scripts/npu_handoff.py snapshot \
+python "$SKILL_DIR/scripts/npu_handoff.py" snapshot \
   --source <torch_npu源码仓> --api <完整API> \
   --test-file <仓内相对路径> --output <本次尝试目录>/snapshot.json
 ```
 
 多个文件重复传 `--test-file`，用 `--extra-path` 带上依赖的文件。
 
-加载指定环境，沿用本批选卡、分布式配置和超时。`ATTEMPT` 是尝试目录的绝对路径；按仓内相对路径逐文件运行，保留原进程退出码。
+沿用本批选卡、分布式配置和超时。`ATTEMPT` 是尝试目录的绝对路径；按仓内相对路径逐文件运行，保留原进程退出码。
 
 ```bash
-if ASCEND_WORK_PATH="$ATTEMPT" RUN_SUPPLEMENT_API_TESTS=1 "$PYTHON" \
+if ASCEND_WORK_PATH="$ATTEMPT" RUN_SUPPLEMENT_API_TESTS=1 python \
   "$SKILL_DIR/scripts/run_npu_unittest.py" --source "$TORCH_NPU" \
   --file "$TEST_FILE" --attempt "$ATTEMPT" >"$LOG" 2>&1; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" >"$LOG.exit"

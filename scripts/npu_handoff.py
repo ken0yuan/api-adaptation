@@ -5,11 +5,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import time
 import uuid
 import xml.etree.ElementTree as ET
 
 from step1_remote import collect_files, write_json
+from run_npu_unittest import installed_wheel_sha
+from build_step3_wheel import implementation_digest, loop_root
 
 
 def load(path):
@@ -28,6 +31,8 @@ def source_hashes(root, snap):
 def snapshot(args):
     if len(set(args.test_file)) != len(args.test_file) or not args.api.strip():
         raise ValueError('需要 API 标识和互不重复的测试文件')
+    if getattr(args, 'build_record', None) and not args.results:
+        raise ValueError('--build-record 需要本批 --results')
     snap = {'api': args.api, 'test_files': args.test_file, 'extra_paths': args.extra_path,
             'source': str(args.source), 'started_ns': time.time_ns()}
     snap['files'] = source_hashes(args.source, snap)
@@ -39,6 +44,38 @@ def snapshot(args):
         design = row['adaptation']
         check_design(design, results.parent.parent)
         snap['adaptation_attempt'] = design['attempt']
+        run = results.parent.parent
+        basic_path = run / 'basic_information.json'
+        basic = load(basic_path) if basic_path.is_file() else {}
+        build_record = getattr(args, 'build_record', None)
+        build = None
+        if build_record:
+            build = load(evidence_path(run, build_record))
+        elif 'last-torchnpu-wheel-sources' in basic:
+            root = loop_root(run)
+            wheel = (root / basic['last-torchnpu-wheel']).resolve()
+            sources = basic['last-torchnpu-wheel-sources']
+            branch = load(run / 'adapt-information.json')['development-branch']
+            repos = {name: dict(sources[name], path=str((root / basic[field]).resolve()), branch=branch)
+                     for name, field in (('torchnpu', 'torch_npu_latest_source'), ('opplugin', 'op_plugin_source'))}
+            build = {'wheel': str(wheel), 'sha256': wheel.parent.name, 'repositories': repos}
+        if build:
+            wheel = Path(build['wheel'])
+            repos = build['repositories']
+            if (Path(repos['torchnpu']['path']).resolve() != args.source.resolve()
+                    or Path(repos['opplugin']['path']).resolve() != (args.source/'third_party/op-plugin').resolve()
+                    or (loop_root(run) / basic['last-torchnpu-wheel']).resolve() != wheel
+                    or not wheel.is_file() or wheel.parent.name != build['sha256']):
+                raise ValueError('构建记录与本次 torch_npu 源码或归档 wheel 不一致')
+            for name, repo in repos.items():
+                if implementation_digest(repo) not in (repo['implementation_sha256'], repo.get('prebuild_implementation_sha256')):
+                    raise ValueError(f'{name} 源码在构建后有变化，请重新构建 wheel')
+            import torch_npu
+            if installed_wheel_sha(torch_npu) != build['sha256']:
+                raise ValueError('任务解释器加载的 torch_npu 与本次构建的 wheel 不一致')
+            snap['build'] = build
+        elif basic.get('op_plugin_source') and row['next_step'] == 'step3':
+            raise ValueError('双仓实现复测前请先构建本批 wheel')
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open('x', encoding='utf-8') as output:
         json.dump(snap, output, indent=2, ensure_ascii=False)
@@ -187,6 +224,8 @@ def record(args, run):
                 raise ValueError(f'缺少本次 unittest 回执：{filename}')
             continue
         data = load(receipt)
+        if 'build' in snap and data.get('wheel_sha256') != snap['build']['sha256']:
+            raise ValueError(f'用例实际加载的 wheel 与执行前快照不一致：{filename}')
         if (data.get('file_hashes') != {filename: snap['files'][filename]}
                 or data.get('selected_files') != [filename] or data.get('junit_generated') is not True):
             raise ValueError(f'unittest 回执与执行前快照不符：{filename}')
@@ -256,6 +295,7 @@ def main():
             sub.add_argument('--api', required=True)
         if action == 'snapshot':
             sub.add_argument('--results', type=Path, help='Step3: bind snapshot to the active design')
+            sub.add_argument('--build-record', type=Path, help=argparse.SUPPRESS)  # Earlier run receipts.
             sub.add_argument('--test-file', action='append', required=True)
             sub.add_argument('--extra-path', action='append', default=[])
             sub.add_argument('--output', type=Path, required=True)
@@ -293,7 +333,7 @@ def main():
                 raise ValueError('当前测试或 helper 与 NPU 执行前不同')
             print(json.dumps({'api': args.api, 'execution': row['execution'], 'report': row['report']},
                              ensure_ascii=False))
-    except (ValueError, KeyError, TypeError, OSError) as exc:
+    except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f'NPU_HANDOFF: {exc}\n')
 
 

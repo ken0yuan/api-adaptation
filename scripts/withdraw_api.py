@@ -16,7 +16,7 @@ from branch_mapping import branch_group, grouped_mapping
 from preparation_state import locked, write_json
 from prepare_development_branch import current_branch, read_object
 from pr_tracking import file_lock
-from publish_pr import issue_lock
+from publish_pr import ISSUE_DIRS, issue_lock
 from reconcile_prs import resolve_rows
 from refresh_api_support_db import NIGHTLY_TABLE
 
@@ -263,9 +263,11 @@ def withdraw(run, api, source=None, dry=False, final_report=None):
     mapping_path = contained(data, 'branch-mapping.json')
     with ExitStack() as stack:
         stack.enter_context(locked(data / 'source_code/.torchnpu-source.lock'))
-        issue = run / 'issue.json'
-        if issue.is_file():
-            stack.enter_context(issue_lock(run, read_object(issue)['url'].rstrip('/').lower()))
+        material_dirs = [Path('.'), *(Path(name) for name in ISSUE_DIRS)]
+        issue_paths = [contained(run, folder / 'issue.json') for folder in material_dirs]
+        urls = {read_object(path)['url'].rstrip('/').lower() for path in issue_paths if path.is_file()}
+        for url in sorted(urls):
+            stack.enter_context(issue_lock(run, url))
         stack.enter_context(file_lock(data / '.pr-tracking.lock', wait=True))
         stack.enter_context(record_lock(result_path))
         basic = read_object(run / 'basic_information.json')
@@ -285,17 +287,18 @@ def withdraw(run, api, source=None, dry=False, final_report=None):
             raise ValueError(f'Resume the incomplete withdrawal of {pending} first')
         if canonical in excluded and not pending:
             return {'status': 'ALREADY_WITHDRAWN', 'api': canonical}
-        receipt_path = run / 'pr.json'
-        receipt = read_object(receipt_path) if receipt_path.exists() else {}
-        if receipt:
-            if receipt.get('cleanup-completed') or receipt.get('head') != branch:
-                raise ValueError('PR already reconciled or branch does not match')
-            index = data / 'pr-tracking.json'
-            if index.exists():
-                states = [v['pr_status'] for v in json.loads(index.read_bytes())
-                          if v['run_data'] == run.relative_to(root).as_posix()]
-                if any(v in ('merged', 'merged_pending', 'closed') for v in states):
-                    raise ValueError('PR is already merged or closed')
+        receipts = [read_object(path) for directory in material_dirs
+                    if (path := contained(run, directory / 'pr.json')).is_file()]
+        if any(r.get('cleanup-completed') or r.get('head') != branch for r in receipts):
+            raise ValueError('PR already reconciled or branch does not match')
+        index = data / 'pr-tracking.json'
+        if index.exists():
+            states = [v['pr_status'] for v in json.loads(index.read_bytes())
+                      if v['run_data'] == run.relative_to(root).as_posix()]
+            if any(v in ('merged', 'merged_pending', 'closed') for v in states):
+                raise ValueError('PR is already merged or closed')
+            if states and not receipts:
+                raise ValueError('Tracked PR has no publication receipt')
         task_list = adapt['task-branches']
         tasks = [t for t in task_list if t.startswith('adapt-')]
         resolved = resolve_rows(db, (t[6:] for t in tasks), table)
@@ -371,7 +374,9 @@ def withdraw(run, api, source=None, dry=False, final_report=None):
         mapping = groups.get(group, {})
         removed_maps = sorted(t for t in owned if mapping.get(t) == branch)
         remaining = [t for t in task_list if t not in owned]
-        drafts = [n for n in ('issue-title.txt','issue-body.md','pr-title.txt','pr-body.md') if contained(run,n).is_file()]
+        drafts = [(folder / name).as_posix() for folder in material_dirs
+                  for name in ('issue-title.txt', 'issue-body.md', 'pr-title.txt', 'pr-body.md')
+                  if contained(run, folder / name).is_file()]
         pattern = re.compile(r'(?<![\w.])(?:' + '|'.join(re.escape(n) for n in names) + r')(?![\w.])')
         stale_drafts = [n for n in drafts if pattern.search((run / n).read_text(encoding='utf-8-sig'))]
         if not remaining:
@@ -386,7 +391,7 @@ def withdraw(run, api, source=None, dry=False, final_report=None):
                        preserve_shared_evidence=shared, review_source=sorted(review), shared_tests=sorted(shared_tests),
                        review_implementation=sorted(set(implementation)),
                        remove_mappings=removed_maps, reexport_apis=reexport,
-                       refresh_drafts=drafts, drafts_naming_api=stale_drafts, refresh_original_pr=bool(receipt))
+                       refresh_drafts=drafts, drafts_naming_api=stale_drafts, refresh_original_pr=bool(receipts))
         if dry:
             return dict(status='WITHDRAWAL_PREVIEW', **summary)
         if remaining and stale_drafts:

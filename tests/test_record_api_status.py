@@ -121,6 +121,41 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(result['next_steps'], {'torch.foo':'step4'})
         self.assertEqual(json.loads(self.adapt.read_text())['development-branch'], 'adapt-set-test')
 
+    def test_publish_scope_accepts_existing_support_without_inventing_an_execution(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute('UPDATE "API支持数据" SET "适配策略"=? WHERE "API名称"=?', ('已支持', 'torch.bar'))
+        self.digest = hashlib.sha256(self.db.read_bytes()).hexdigest()
+        tested = dict(self.entry, api='torch.foo', execution='pass', report='test.log')
+        known = {'api': 'torch.bar', 'strategy': '已支持', 'execution': 'not_run'}
+        self.run_status('pass', [tested, known])
+        result = record_status(self.adapt, self.db, self.results, repositories=['torchnpu'])
+        self.assertEqual(result['publish-repositories'], ['torchnpu'])
+        reused = json.loads(self.results.read_bytes())['results'][1]
+        self.assertEqual((reused['status'], reused['next_step'], reused['execution']), ('支持', 'step4', 'not_run'))
+        for pending in ({'strategy': '补充testcase'}, {'test_files': ['test.py']}, {'execution': 'blocked'}):
+            with self.subTest(pending=pending):
+                self.results.write_text(json.dumps({'results': [tested, dict(known, **pending)]}))
+                with self.assertRaisesRegex(ValueError, '尚未全部交付'):
+                    record_status(self.adapt, self.db, self.results, repositories=['torchnpu'])
+
+    def test_publish_scope_requires_complete_handoff_and_keeps_published_repositories(self):
+        self.run_status('fail')
+        with self.assertRaisesRegex(ValueError, '尚未全部交付'):
+            record_status(self.adapt,self.db,self.results,repositories=['opplugin'])
+        self.assertNotIn('publish-repositories',json.loads(self.adapt.read_bytes()))
+        self.run_status('pass')
+        with self.assertRaisesRegex(ValueError, '尚未全部交付'):
+            record_status(self.adapt,self.db,self.results,repositories=['opplugin'])
+        self.run_status('pass', [dict(self.entry, execution='pass', report='test.log'),
+                                 dict(self.entry, api='torch.bar', database_api='torch.bar', execution='pass', report='test.log')])
+        result = record_status(self.adapt,self.db,self.results,repositories=['opplugin','opplugin'])
+        self.assertEqual(result['publish-repositories'], ['opplugin'])
+        (self.root/'opplugin').mkdir()
+        (self.root/'opplugin/pr.json').write_text('{}')
+        result = record_status(self.adapt,self.db,self.results,repositories=['torchnpu'])
+        self.assertEqual(result['publish-repositories'], ['torchnpu','opplugin'])
+        self.assertEqual(result['publish-repositories'], json.loads(self.adapt.read_bytes())['publish-repositories'])
+
     def test_fail_dispatches_adaptation_design(self):
         result = self.run_status('fail')
         self.assertEqual(result['api-status'], {'torch.foo':'待适配'})

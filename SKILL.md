@@ -51,5 +51,6 @@ description: 处理 PyTorch API 的 NPU 适配与测试用例补充。当用户�
 | 测试文件 | `results[].test_files[]`，路径相对本次 torch_npu 源码仓 |
 | NPU 验证 | `results[].execution` 记录运行状态，`results[].report` 指向实测报告或阻塞记录 |
 | GPU 验证 | `results[].device_validation.cuda` 中的 `execution`、`report`、`reason` 分别记录运行状态、报告和原因 |
+| 待发布仓库 | `adapt-information.json` 的 `publish-repositories`，按实际改动填写 `torchnpu`、`opplugin` 中的一项或两项 |
 | 本批进度 | 任务状态文件的 `api-status`，按 API 正名记录 |
 | 未完成事项 | 随结果交回尚未完成的 API、原因和已有材料 |

@@ -14,46 +14,48 @@
 
 ## 第一步：修改实际执行的代码
 
-从已登记方案中的文件和符号开始，按每处改动要恢复的行为实施。涉及 C++ 绑定、注册声明、模板或后端实现时，按所在仓库的流程修改、生成和构建。仅在测试里补别名、换入口或放宽断言，不能交付用户需要的功能。
+从方案中的文件和符号开始实施。插件算子、注册声明和模板在 `op_plugin_source` 的开发分支修改，torch_npu 接口和公开 API 回归用例在 `torch_npu_latest_source` 的同名分支修改。分别核对两仓的 diff，包含新增文件。仅在测试里补别名、换入口或放宽断言，不能交付用户需要的功能。
 
 先看分支的 `version.txt`。对多版本共用的代码，从目标版本起启用新路径，保留更早版本原有行为；同一版本号下的 nightly 接口有差异时，沿用仓内能区分该能力的条件。新增的声明、定义及符号引用都要受相应条件保护。结合受影响的版本取得编译或运行证据，在报告中区分已验证的版本和仍待验证的版本。见[兼容写法](../references/cuda-and-compatibility.md#在共享源码中隔离新接口)。
 
 ## 第二步：构建并确认本次实现已加载
 
-记录本次涉及的每个仓库、提交、实际 diff 和构建命令。修改 torch_npu 或 op-plugin 后，按该分支的构建流程重新编译并打包。op-plugin 由 torch_npu 集成时，确认构建使用本次修改的 op-plugin 源码，再生成包含该改动的 torch-npu wheel。构建失败时沿首个相关错误修复。
+记录本次涉及的每个仓库、提交、实际 diff 和构建命令。编译前核对本批 op-plugin 差异，包含新增、修改和删除。下方构建脚本将这份 diff 保存到 `RUN_DIR/opplugin/build-diffs/<本次构建>/source.patch`。复测通过后随结果交回该路径，可从 `basic_information.json` 的 `last-torchnpu-wheel-sources.opplugin.source_diff.path` 读取。修改 torch_npu 或 op-plugin 后，按该分支的构建流程重新编译并打包。op-plugin 由 torch_npu 集成时，确认构建使用本次修改的 op-plugin 源码，再生成包含该改动的 torch-npu wheel。构建失败时沿首个相关错误修复。
 
-构建产物统一落到任务工作区的 `data/wheels/builds/<run-id>/<sha256>/<原wheel文件名>`。同批多次构建分别保存，报告记录本次实际使用的归档路径。独立调用时按此目录归档，用任务解释器安装归档包；AI_LOOP 调用时用下面的入口归档并登记 `last-torchnpu-wheel`：
+AI_LOOP 双仓任务从 AI_LOOP 根目录加载 `basic_information.json` 的 `activate` 指向的环境脚本。激活后，下面的 `python` 就是本批的 `venv/bin/python`。构建脚本核对两仓都在本批开发分支，从 torch_npu 根目录编译，把新 wheel 归档到 `data/wheels/builds/<run-id>/<sha256>/` 并登记到 `last-torchnpu-wheel`。
 
 ```bash
-WHEEL=$(python3 "$AI_LOOP_ROOT/scripts/task_torchnpu_wheel.py" \
-  --basic-information "$RUN/basic_information.json" --built-wheel "$BUILT_WHEEL") || exit 1
-"$TASK_PYTHON" -m pip install --no-deps --force-reinstall "$WHEEL"
+source "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["activate"])' "$RUN/basic_information.json")" || exit 1
+WHEEL=$(python "$SKILL_DIR/scripts/build_step3_wheel.py" --run-dir "$RUN") || exit 1
+python -m pip install --no-deps --force-reinstall "$WHEEL" || exit 1
 ```
 
-在新的任务 Python 进程核对实际导入路径和构建信息，再开始回归。仅修测试或构建失败时保留上次的 wheel 记录。整批删除前一并清理该批构建包；单个 API 撤项时保留同批共用的包。
+同批多个 API 验证同一版实现时共用这个 wheel。同批再次编译时，脚本先还原上次生成的内容，保留同文件中其他行的新适配，再相对 Step 3 的分支起点保存累计 diff。新适配直接修改了生成行时，脚本保留现场并指出文件。任一仓的实现再改就重新构建；仅修用例时沿用已验证的构建。独立调用或旧单仓任务沿用原分支的构建命令，归档并安装本轮 wheel。旧 AI_LOOP 任务仍用 `task_torchnpu_wheel.py --basic-information "$RUN/basic_information.json" --built-wheel "$BUILT_WHEEL"` 登记。整批删除时清理该批构建包，单个 API 撤项时保留同批共用的包。
 
 ## 第三步：原样重跑失败调用，再测受影响的入口
 
 在新的尝试目录保存执行前快照，`--results` 将它绑定到本版方案。`TEST` 是相对 torch_npu 源码仓的路径；多个文件重复传 `--test-file`，helper 或数据用 `--extra-path`。
 
 ```bash
-python3 "$SKILL_DIR/scripts/npu_handoff.py" snapshot \
+python "$SKILL_DIR/scripts/npu_handoff.py" snapshot \
   --results "$RUN/api-loop/result.json" --api "$API" --source "$TORCH_NPU" \
   --test-file "$TEST" --output "$ATTEMPT/snapshot.json"
 ```
 
-1. 用原输入、初始状态、调用顺序和预期断言复测同一公开入口。原来在前一步报错的，本轮要继续执行到最终结果或副作用。用[Step 0.1 的 unittest 入口](step0.1-testcase_development.md#在-npu-运行并交回证据)逐文件运行，沿用 `ASCEND_WORK_PATH="$ATTEMPT"` 保存日志、JUnit 和异常转储。独立探针沿用原命令。
+1. 用原输入、初始状态、调用顺序和预期断言复测同一公开入口。原来在前一步报错的，本轮要继续执行到最终结果或副作用。用已激活的 venv 的 `python` 调用 [Step 0.1 的 unittest 入口](step0.1-testcase_development.md#在-npu-运行并交回证据)逐文件运行，沿用 `ASCEND_WORK_PATH="$ATTEMPT"`。脚本核对实际加载的包与本批登记的 wheel。独立探针在同一任务环境沿用原命令。
 2. 在新构建上直接复跑已有回归用例，覆盖方案列出的相邻入口和下游用法。只有发现用例的实际调用或断言没有验证它声称的功能，或应测场景缺少用例时，才记录具体缺口，交回 [Step 0.1](step0.1-testcase_development.md) 修正或补充用例，再由 [Step 1](step1-testcase_validation.md) 重新验收。有效用例仍测出实现错误时，留在 Step 3 修复实现。
 3. 在 `report.md` 并列记录原预期、修复前实测及修复后实测；为受影响的入口和下游用法列出用例、关键断言和观察值。注明运行命令、设备、wheel 及退出码，原始输出留在本次 `test.log`。
 
 按实际结果登记 NPU 尝试。所有应测项均执行并通过填 `pass`，断言失败或实现报错填 `fail`，未跑齐填 `partial`，全跳过填 `skip`，环境阻塞填 `blocked`。尚未开始保持 `not_run`；阻塞且没有执行日志时可省略 `--log`。
 
 ```bash
-python3 "$SKILL_DIR/scripts/npu_handoff.py" record \
+python "$SKILL_DIR/scripts/npu_handoff.py" record \
   --source "$TORCH_NPU" --results "$RUN/api-loop/result.json" \
   --snapshot "$ATTEMPT/snapshot.json" --execution "$EXECUTION" \
-  --report "$ATTEMPT/report.md" --log "$ATTEMPT/test.log"
+  --report "$ATTEMPT/report.md" --log "$ATTEMPT/test.log" --require-junit
 ```
+
+独立探针用原始执行日志登记，省略 `--require-junit`。
 
 ## 输出与恢复记录
 

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import importlib
+from importlib import metadata
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,20 @@ import platform
 import sys
 import unittest
 import xml.etree.ElementTree as ET
+
+
+def installed_wheel_sha(module):
+    try:
+        dist = metadata.distribution('torch-npu')
+    except metadata.PackageNotFoundError:
+        return None
+    if Path(module.__file__).resolve() != Path(dist.locate_file('torch_npu/__init__.py')).resolve():
+        return None
+    info = json.loads(dist.read_text('direct_url.json') or '{}').get('archive_info', {})
+    digest = info.get('hashes', {}).get('sha256')
+    if not digest and info.get('hash', '').startswith('sha256='):
+        digest = info['hash'][len('sha256='):]
+    return digest
 
 
 def run_file(source, filename, attempt):
@@ -23,6 +38,7 @@ def run_file(source, filename, attempt):
         raise ValueError(f'Expected one existing Python test file: {relative}')
     if not torch.npu.is_available():
         raise RuntimeError('NPU unavailable')
+    wheel_sha = installed_wheel_sha(torch_npu)
     model = torch.npu.get_device_name(0)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     folder = attempt / 'unittest' / relative
@@ -65,6 +81,8 @@ def run_file(source, filename, attempt):
                    file_hashes={relative: digest}, junit=counts, junit_generated=True,
                    test_started=True, scope=relative, test_exit_code=code,
                    test_exit_code_display=str(code), execution_status=status)
+    if wheel_sha:
+        receipt['wheel_sha256'] = wheel_sha
     (folder / 'execution-result.json').write_text(
         json.dumps(receipt, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     return code
