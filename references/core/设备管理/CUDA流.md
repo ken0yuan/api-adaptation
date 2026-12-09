@@ -14,7 +14,7 @@
 
 ### 普通 Event 怎样建立跨流依赖
 
-从 `consumer.wait_stream(producer)` 看，两条流传给不同的操作：`producer.record_event()` 返回事件，`consumer.wait_event(event)` 在消费流上使用**同一个事件**。事件标记的是记录前已提交到生产流的工作。下面用默认参数创建的普通 Event 说明这条链路。[从 PyTorch 入口到 ACL 的调用示例](../../../examples/core/设备管理/CUDA流/wait_stream.md)
+从 `consumer.wait_stream(producer)` 看，两条流传给不同的操作：`producer.record_event()` 返回事件，`consumer.wait_event(event)` 在消费流上使用**同一个事件**。事件标记的是记录前已提交到生产流的工作。下面用默认参数创建的普通 Event 说明这条链路。事件侧的实现见[普通事件的跨流记录与等待](../流与事件管理/事件.md#普通事件的跨流记录与等待)。[从 PyTorch 入口到 ACL 的调用示例](../../../examples/core/设备管理/CUDA流/wait_stream.md)
 
 1. **Python 选流。** 在 `torch_npu/npu/streams.py`，`Stream.record_event` 创建或复用事件，显式调用 `event.record(self)`；`Stream.wait_event` 调用 `event.wait(self)`。单独调用 `Event.record()` 或 `Event.wait()` 时，只有参数是 `None` 才取当前流。`torch_npu/npu/utils.py` 的 `current_stream` 初始化运行环境，从 `_npu_getCurrentStream` 取得流 ID、设备索引、设备类型，再用这三个值构造 Stream。显式传入生产流或消费流时直接使用该对象，即使另外一条流正处于上下文中。
 2. **从 Python 进入 C++。** `Event` 继承 `torch_npu._C._NPUEventBase`。`super().record(stream)` 和 `super().wait(stream)` 分别进入 `torch_npu/csrc/npu/Event.cpp` 的 `THNPEvent_record`、`THNPEvent_wait`。两处都用 `THPStream_Check` 检查流对象，用 `c10::Stream::unpack3` 从上述三个字段还原流，再释放 GIL。此时 Python 的 `self` 对应持有 `npu_event` 的绑定对象。
