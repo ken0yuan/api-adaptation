@@ -365,29 +365,80 @@ class WslTests(unittest.TestCase):
         import step1_wsl_gpu as gpu
         from contextlib import ExitStack
 
-        out = self.root/'batch'
-        out.mkdir()
+        ai_loop = self.root/'AI_LOOP'
+        run = ai_loop/'data/run_data/example'
+        out = run/'batch'
+        out.mkdir(parents=True)
+        proxy_url = 'socks5h://127.0.0.1:13128'
+        write_json(ai_loop/'api-defaults.json', {'github_proxy': proxy_url})
         (out/'manifest.json').write_bytes(self.raw)
         cfg = self.root/'config.json'
-        write_json(cfg, dict(run_dir=str(self.root), results=str(self.root/'results.json'), device='cuda'))
+        write_json(cfg, dict(run_dir=str(run), results=str(run/'results.json'), device='cuda'))
+        attempts = []
+
+        def unavailable(*args, **kwargs):
+            attempts.append(gpu.GITHUB_PROXY.get())
+            raise RuntimeError('connection refused')
+
         with ExitStack() as stack:
             stack.enter_context(patch.object(gpu, 'bundle_files', return_value=(self.manifest, self.raw, {})))
             stack.enter_context(patch.object(gpu, 'accepted_rows'))
-            probe = stack.enter_context(patch.object(gpu, 'gh', side_effect=FileNotFoundError('gh')))
+            probe = stack.enter_context(patch.object(gpu, 'gh', side_effect=unavailable))
             request = stack.enter_context(patch.object(gpu, 'request', return_value={'status':'needs_workstation'}))
             submit = stack.enter_context(patch.object(gpu, 'submit'))
             finish = stack.enter_context(patch.object(gpu, 'finish_direct', return_value={'run_id':17}))
             self.assertEqual(gpu.run_gpu(cfg, out)['status'], 'needs_workstation')
+            self.assertEqual(attempts, [''] * 3 + [proxy_url] * 3)
             submit.assert_not_called()
-            probe.side_effect = None
+
+            def proxy_only(*args, **kwargs):
+                if not gpu.GITHUB_PROXY.get():
+                    return unavailable(*args, **kwargs)
+                attempts.append(gpu.GITHUB_PROXY.get())
+                return '42'
+
+            attempts.clear()
+            probe.side_effect = proxy_only
             def ambiguous(bundle, direct, branch):
+                self.assertEqual(gpu.GITHUB_PROXY.get(), proxy_url)
                 direct.mkdir()
-                write_json(direct/'submission.json', dict(phase='dispatch_requested', branch=branch))
+                (direct/'manifest.json').write_bytes(self.raw)
+                write_json(direct/'submission.json', dict(phase='dispatch_requested', branch=branch,
+                                                          github_route='proxy'))
                 raise RuntimeError('connection reset')
+
+            def finish_in_proxy_mode(config, direct):
+                self.assertEqual(gpu.GITHUB_PROXY.get(), proxy_url)
+                return {'run_id': 17}
+
             submit.side_effect = ambiguous
+            finish.side_effect = finish_in_proxy_mode
             self.assertEqual(gpu.run_gpu(cfg, out)['run_id'], 17)
-            finish.assert_called_once()
+            self.assertEqual(attempts, [''] * 3 + [proxy_url])
+            self.assertEqual(gpu.run_gpu(cfg, out)['run_id'], 17)
+            self.assertEqual(attempts, [''] * 3 + [proxy_url])
+            self.assertEqual(finish.call_count, 2)
+            submit.assert_called_once()
             self.assertEqual(request.call_count, 1)
+
+    def test_gh_sets_proxy_for_only_the_selected_transport(self):
+        import step1_wsl_gpu as gpu
+
+        proxy_url = 'socks5h://127.0.0.1:13128'
+        inherited = {'https_proxy': 'http://inherited', 'ALL_PROXY': 'http://inherited',
+                     'NO_PROXY': '*', 'GH_HOST': 'github.com'}
+        completed = gpu.subprocess.CompletedProcess([], 0, stdout='42', stderr='')
+        with patch.dict(os.environ, inherited, clear=True), patch.object(
+                gpu.subprocess, 'run', return_value=completed) as run:
+            with gpu.github_transport(''):
+                gpu.gh('api', 'meta')
+            self.assertEqual(run.call_args.kwargs['env'], {'GH_HOST': 'github.com'})
+            with gpu.github_transport(proxy_url):
+                gpu.gh('api', 'meta')
+            self.assertEqual(run.call_args.kwargs['env'], {'GH_HOST': 'github.com', 'HTTPS_PROXY': proxy_url})
+            gpu.gh('api', 'meta')
+            self.assertIsNone(run.call_args.kwargs['env'])
+            self.assertEqual(dict(os.environ), inherited)
 
     def test_server_request_is_idempotent_and_preserves_npu_result(self):
         run = self.root / 'run'

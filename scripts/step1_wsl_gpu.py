@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Submit an exported Step1 bundle from a GitHub-enabled workstation; return GPU evidence."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 import datetime
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -22,6 +24,9 @@ from step1_remote import export_inputs, prepare, write_json
 
 REPO = 'the-fall-moon/git_test_demo'
 WORKFLOW = 'wsl-gpu-tests.yml'
+# None inherits the caller's environment. An empty string forces a direct connection.
+GITHUB_PROXY = ContextVar('github_proxy', default=None)
+GITHUB_ACCESS_ERRORS = (FileNotFoundError, RuntimeError, subprocess.TimeoutExpired)
 
 
 def digest(data):
@@ -136,12 +141,28 @@ def request(config_path, output):
     return publish_request(path, ticket)
 
 
+@contextmanager
+def github_transport(proxy):
+    token = GITHUB_PROXY.set(proxy)
+    try:
+        yield
+    finally:
+        GITHUB_PROXY.reset(token)
+
+
 def gh(*args, payload=None, timeout=120):
     command = ['gh', *args]
     if payload is not None:
         command += ['--input', '-']
+    env = None
+    proxy = GITHUB_PROXY.get()
+    if proxy is not None:
+        env = {key: value for key, value in os.environ.items()
+               if key.lower() not in {'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'}}
+        if proxy:
+            env['HTTPS_PROXY'] = proxy
     proc = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
-                          capture_output=True, text=True, encoding='utf-8', timeout=timeout)
+                          capture_output=True, text=True, encoding='utf-8', timeout=timeout, env=env)
     if proc.returncode:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
     return proc.stdout
@@ -199,6 +220,8 @@ def submit(bundle, output, branch):
     state = {'repository': REPO, 'workflow': WORKFLOW, 'branch': branch, 'driver': 'unittest',
              'python_version': '.'.join(map(str, manifest['python_minor'])),
              'cuda_build': manifest['torch_index'].rsplit('/', 1)[-1], 'phase': 'preparing'}
+    if GITHUB_PROXY.get():
+        state['github_route'] = 'proxy'
     write_json(output / 'submission.json', state)
     base = api('')
     base_sha = api('git/ref/heads/' + base['default_branch'])['object']['sha']
@@ -511,6 +534,29 @@ def finish_direct(config, direct):
             time.sleep(10)
 
 
+def configured_github_proxy(run):
+    root = ai_loop_root(run)
+    if root is None or not (root / 'api-defaults.json').is_file():
+        return None
+    defaults = json.loads((root / 'api-defaults.json').read_text(encoding='utf-8'))
+    proxy = defaults.get('github_proxy', '')
+    if not isinstance(proxy, str):
+        raise ValueError('api-defaults.json github_proxy must be a URL string')
+    return proxy.strip()
+
+
+def probe_github():
+    for attempt in range(1, 4):
+        try:
+            gh('api', '--hostname', 'github.com', f'repos/{REPO}/actions/workflows/{WORKFLOW}',
+               '--jq', '.id', timeout=15)
+            return True
+        except GITHUB_ACCESS_ERRORS as error:
+            route = '代理' if GITHUB_PROXY.get() else '直连'
+            print(f'GitHub {route}探测失败（{attempt}/3）：{error}', file=sys.stderr, flush=True)
+    return False
+
+
 def run_gpu(config_path, output):
     """Choose one route per export and wait for a direct dispatch in this process."""
     from npu_handoff import record_lock
@@ -532,12 +578,15 @@ def run_gpu(config_path, output):
         ticket = output / 'step1-request.json'
         if ticket.exists():
             return request(config_path, output)
+        proxy = configured_github_proxy(run)
+        routes = ('', proxy) if proxy else (proxy,)
         if state_path.exists():
             state = json.loads(state_path.read_bytes())
             if (direct / 'manifest.json').read_bytes() != (output / 'manifest.json').read_bytes():
                 raise ValueError('Direct submission belongs to a different export')
             if state.get('run_id') or state['phase'] == 'dispatch_requested':
-                return finish_direct(config, direct)
+                with github_transport(proxy if state.get('github_route') == 'proxy' else routes[0]):
+                    return finish_direct(config, direct)
             # submit() durably records dispatch_requested before sending its POST.
             if state['phase'] not in ('preparing', 'committed'):
                 raise ValueError('Unknown direct submission phase')
@@ -546,21 +595,20 @@ def run_gpu(config_path, output):
         if (output / 'manifest.json').read_bytes() != raw:
             raise ValueError('Bundle and export manifest differ')
         accepted_rows(config, manifest)
-        try:
-            gh('api', '--hostname', 'github.com', f'repos/{REPO}/actions/workflows/{WORKFLOW}',
-               '--jq', '.id', timeout=15)
-        except (FileNotFoundError, RuntimeError, subprocess.TimeoutExpired) as error:
-            print(f'GitHub 工作流探测失败，登记工作站请求：{error}', file=sys.stderr, flush=True)
-            return request(config_path, output)
-        try:
-            submit(output / 'bundle.zip', direct, 'check/direct-' + output.name)
-        except (RuntimeError, FileNotFoundError, subprocess.TimeoutExpired) as error:
-            state = json.loads(state_path.read_bytes()) if state_path.exists() else {}
-            if state.get('phase') != 'dispatch_requested' or re.search(r'HTTP (401|403|404)\b', str(error)):
-                print(f'GitHub 未接受直接派发，登记工作站请求：{error}', file=sys.stderr, flush=True)
-                return request(config_path, output)
-            # The dispatch may have succeeded despite a lost response. Recover it by SHA.
-        return finish_direct(config, direct)
+        for route in routes:
+            with github_transport(route):
+                if not probe_github():
+                    continue
+                try:
+                    submit(output / 'bundle.zip', direct, 'check/direct-' + output.name)
+                except GITHUB_ACCESS_ERRORS as error:
+                    state = json.loads(state_path.read_bytes()) if state_path.exists() else {}
+                    if state.get('phase') != 'dispatch_requested' or re.search(r'HTTP (401|403|404)\b', str(error)):
+                        print(f'GitHub 未接受派发，登记工作站请求：{error}', file=sys.stderr, flush=True)
+                        break
+                    # The dispatch may have succeeded despite a lost response. Recover it by SHA.
+                return finish_direct(config, direct)
+        return request(config_path, output)
 
 
 def main():
